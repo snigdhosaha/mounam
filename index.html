@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mounam · মৌনম</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body data-state="BOOT">
+<header>
+  <svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" fill="none" stroke="currentColor">
+    <circle cx="20" cy="20" r="18"/><path d="M20 4 34 28H6ZM20 36 6 12h28Z"/><circle cx="20" cy="20" r="2"/>
+  </svg>
+  <h1>মৌনম</h1>
+  <span>संवाद / SAMVAD: <b id="state">BOOT</b></span>
+  <span class="gold">गुप्त-कूट / P-384 + HASH RATCHET + AES-256-GCM</span>
+  <span>मौनम / NO APP STORAGE</span>
+  <label><input type="checkbox" id="crt"> CRT</label>
+  <button id="burn">अग्नि-विसर्जन / Burn</button>
+</header>
+<main>
+  <section>
+    <p id="status" role="status">Checking cryptography…</p>
+    <label for="in">Peer’s token</label>
+    <textarea id="in" rows="4" spellcheck="false" autocomplete="off"></textarea>
+    <div>
+      <button id="init">आह्वान / Create offer</button>
+      <button id="join">प्रवेश / Join offer</button>
+      <button id="connect">Connect with answer</button>
+    </div>
+    <label for="out">Your token (contains your IP addresses)</label>
+    <textarea id="out" rows="4" readonly></textarea>
+    <button id="copy">Copy token</button>
+    <label><input type="checkbox" id="chaff"> Send chaff traffic</label>
+  </section>
+  <section class="chat">
+    <ul id="log" aria-live="polite"></ul>
+    <div>
+      <input id="text" aria-label="Message" autocomplete="off" spellcheck="false" disabled>
+      <button id="send" disabled>Send</button>
+    </div>
+  </section>
+</main>
+<footer id="hud">Not connected</footer>
+<dialog id="sas">
+  <h2>Compare these with your peer by voice</h2>
+  <p id="number"></p>
+  <p id="mantra"></p>
+  <button id="match">Codes match</button>
+  <button id="mismatch">They differ, burn</button>
+</dialog>
+</body>
+</html>
