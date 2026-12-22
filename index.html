@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; worker-src 'none'; webrtc 'allow'">
+  <title>Mounam — মৌনম</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="scanlines" aria-hidden="true"></div>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="sigil" aria-hidden="true">ॐ</div>
+        <div>
+          <h1>मौनम <span>/ MOUNAM</span></h1>
+          <p class="subtitle">EPHEMERAL PEER COMMUNICATION</p>
+        </div>
+      </div>
+      <div class="pills">
+        <span id="statePill" class="pill">BOOT</span>
+        <span id="suitePill" class="pill gold">PQ SUITE: CHECKING</span>
+        <span class="pill green">ZERO-TRACE MODE</span>
+      </div>
+    </header>
+
+    <section class="notice" id="notice" role="status" aria-live="polite">
+      Initializing cryptographic capabilities…
+    </section>
+
+    <section class="grid">
+      <aside class="panel handshake">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">01 / PEER LINK</p>
+            <h2>Manual handshake</h2>
+          </div>
+          <span class="led" id="connectionLed"></span>
+        </div>
+        <div class="button-row">
+          <button id="createOffer" class="primary" disabled>INITIATE / आह्वान</button>
+          <button id="createAnswer" disabled>JOIN / प्रवेश</button>
+        </div>
+        <label for="tokenInput">Peer token / paste received token</label>
+        <textarea id="tokenInput" spellcheck="false" autocomplete="off" placeholder="Paste the other participant's offer or answer token…"></textarea>
+        <div class="button-row">
+          <button id="applyToken" disabled>PROCESS TOKEN</button>
+          <button id="copyToken" disabled>COPY MY TOKEN</button>
+        </div>
+        <label for="tokenOutput">Your generated token</label>
+        <textarea id="tokenOutput" readonly spellcheck="false" placeholder="Generated offer / answer token appears here…"></textarea>
+        <p class="hint">Exchange tokens through a channel you trust. The safety phrase must be compared independently before sending sensitive information.</p>
+      </aside>
+
+      <section class="panel session">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">02 / SECURE CHANNEL</p>
+            <h2>Encrypted command</h2>
+          </div>
+          <span id="verifiedLabel" class="status-text">NOT VERIFIED</span>
+        </div>
+        <div class="sas">
+          <p class="eyebrow">TRANSCRIPT FINGERPRINT</p>
+          <div id="safetyNumber" class="safety">— — — — — —</div>
+          <div id="mantra" class="mantra">Awaiting authenticated handshake</div>
+          <p class="hint">Compare the complete fingerprint with your peer over a separate trusted channel. A matching value detects token substitution; it does not identify a person by itself.</p>
+        </div>
+        <div class="chatlog" id="chatLog" aria-live="polite" aria-label="Encrypted messages"></div>
+        <form id="chatForm" class="composer">
+          <input id="messageInput" maxlength="4000" autocomplete="off" placeholder="Write an encrypted message…" disabled>
+          <button class="primary" type="submit" id="sendButton" disabled>SEND</button>
+        </form>
+        <div class="button-row secondary-actions">
+          <button id="verifyButton" disabled>MARK FINGERPRINT VERIFIED</button>
+          <button id="burnButton" class="danger">BURN / अग्नि-विसर्जन</button>
+        </div>
+      </section>
+
+      <aside class="panel telemetry">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">03 / LIVE DIAGNOSTICS</p>
+            <h2>Network telemetry</h2>
+          </div>
+          <span class="eyebrow">LOCAL ONLY</span>
+        </div>
+        <dl class="metrics">
+          <div><dt>Connection</dt><dd id="metricConnection">—</dd></div>
+          <div><dt>ICE pair</dt><dd id="metricPair">—</dd></div>
+          <div><dt>RTT</dt><dd id="metricRtt">—</dd></div>
+          <div><dt>Encrypted bytes</dt><dd id="metricBytes">0 B</dd></div>
+          <div><dt>Protocol suite</dt><dd id="metricSuite">—</dd></div>
+          <div><dt>Storage APIs</dt><dd class="good">NOT USED</dd></div>
+        </dl>
+        <div class="feature-list">
+          <p class="eyebrow">CAPABILITY GATES</p>
+          <p id="capWebCrypto">WebCrypto: checking</p>
+          <p id="capKem">ML-KEM-768: checking</p>
+          <p id="capEcdh">P-384 ECDH: checking</p>
+          <p id="capAead">AES-256-GCM: checking</p>
+        </div>
+        <p class="hint">Telemetry is derived from the local RTCPeerConnection. It is not a privacy guarantee and may expose network metadata to the peer.</p>
+      </aside>
+    </section>
+
+    <footer>
+      <span>MOUNAM / STATIC CLIENT / NO APPLICATION BACKEND</span>
+      <span>BEST-EFFORT MEMORY CLEANUP · NOT FORENSIC ERASURE</span>
+    </footer>
+  </main>
+</body>
+</html>
