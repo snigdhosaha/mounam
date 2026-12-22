@@ -13,7 +13,6 @@
 <body>
 <div id="app" class="app" data-state="BOOT">
 
-  <!-- ============ HEADER ============ -->
   <header class="hdr" role="banner">
     <div class="hdr-brand">
       <svg class="emblem" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
@@ -33,7 +32,7 @@
       </div>
     </div>
     <div class="hdr-pills" role="status" aria-live="polite">
-      <span class="pill pill-state" id="pill-state">BOOT</span>
+      <span class="pill pill-state" id="pill-state" data-state="BOOT">BOOT</span>
       <span class="pill pill-suite" id="pill-suite">गुप्त-कूट · P-384</span>
       <span class="pill pill-trace" id="pill-trace">मौनम · ZERO-TRACE</span>
     </div>
@@ -43,7 +42,6 @@
     </div>
   </header>
 
-  <!-- ============ BOOT PANEL ============ -->
   <section class="panel panel-boot" id="panel-boot" aria-label="Boot">
     <div class="boot-box">
       <h1 class="boot-title">मौनम <span>·</span> MO U N A M</h1>
@@ -53,10 +51,8 @@
     </div>
   </section>
 
-  <!-- ============ HANDSHAKE PANEL ============ -->
   <section class="panel panel-handshake" id="panel-handshake" aria-label="Handshake" hidden>
     <div class="hs-grid">
-
       <div class="hs-col">
         <h2 class="hs-title"><span class="hs-num">01</span> INITIATE <em>आह्वान</em></h2>
         <p class="hs-desc">Gather ICE, sanitize SDP, compress, CRC-32C sign, Base64URL encode.</p>
@@ -72,7 +68,6 @@
           <button class="btn btn-primary" id="btn-apply-answer" type="button">Apply Answer &amp; Connect</button>
         </div>
       </div>
-
       <div class="hs-col">
         <h2 class="hs-title"><span class="hs-num">02</span> JOIN <em>प्रवेश</em></h2>
         <p class="hs-desc">Validate, CRC-32C verify, decompress Offer, emit Answer token.</p>
@@ -87,15 +82,11 @@
           </div>
         </div>
       </div>
-
     </div>
   </section>
 
-  <!-- ============ COMMAND CENTER ============ -->
   <section class="panel panel-console" id="panel-console" aria-label="Encrypted Command Center" hidden>
     <div class="console-grid">
-
-      <!-- LEFT: chat + composer -->
       <div class="col-chat">
         <div class="chat-log" id="chat-log" role="log" aria-live="polite"></div>
         <div class="composer">
@@ -108,8 +99,6 @@
           <button class="btn btn-ghost" id="btn-viewonce" type="button" title="Send view-once image">👁 ONCE</button>
         </div>
       </div>
-
-      <!-- RIGHT: telemetry + controls -->
       <aside class="col-side">
         <div class="side-block">
           <h3 class="side-title">NETWORK TELEMETRY</h3>
@@ -121,14 +110,12 @@
             <dt>THROUGHPUT</dt><dd id="tele-throughput">—</dd>
           </dl>
         </div>
-
         <div class="side-block">
           <h3 class="side-title">PRIVACY PROFILE</h3>
           <label class="chk"><input type="checkbox" id="chk-chaff" checked> <span>Chaff / cover traffic</span></label>
           <label class="chk"><input type="checkbox" id="chk-pad" checked> <span>PADMÉ bucket padding</span></label>
           <label class="chk"><input type="checkbox" id="chk-sensory" checked> <span>CRT / synth audio</span></label>
         </div>
-
         <div class="side-block">
           <h3 class="side-title">LIVE MEDIA (PiP)</h3>
           <div class="pip" id="pip" hidden>
@@ -140,30 +127,26 @@
             <button class="btn btn-ghost" id="btn-media-stop" type="button">■ STOP</button>
           </div>
         </div>
-
         <div class="side-block">
           <h3 class="side-title">VERIFICATION</h3>
           <button class="btn btn-gold" id="btn-sas" type="button">Commit-Reveal SAS</button>
         </div>
       </aside>
-
     </div>
   </section>
 
-  <!-- ============ SAS MODAL ============ -->
   <div class="modal" id="modal-sas" hidden role="dialog" aria-modal="true" aria-labelledby="sas-title">
     <div class="modal-box">
       <h2 class="modal-title" id="sas-title">Safety Number &amp; Mantra Fingerprint</h2>
       <div class="sas-num" id="sas-num">—</div>
       <div class="sas-mantra" id="sas-mantra">—</div>
-      <p class="sas-hint">Compare both sides out-of-band before trusting. Commit-reveal prevents grinding.</p>
+      <p class="sas-hint" id="sas-hint">Commit-reveal prevents grinding. Compare both sides out-of-band.</p>
       <div class="modal-actions">
         <button class="btn btn-primary" id="btn-sas-close" type="button">CLOSE</button>
       </div>
     </div>
   </div>
 
-  <!-- ============ VIEW-ONCE MODAL ============ -->
   <div class="modal" id="modal-viewonce" hidden role="dialog" aria-modal="true" aria-labelledby="vo-title">
     <div class="modal-box modal-box-vo">
       <h2 class="modal-title" id="vo-title">View-Once Media</h2>
@@ -176,9 +159,7 @@
     </div>
   </div>
 
-  <!-- ============ TOAST ============ -->
   <div class="toast" id="toast" hidden role="alert"></div>
-
 </div>
 <script type="module" src="app.js"></script>
 </body>
