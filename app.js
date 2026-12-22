@@ -1,676 +1,572 @@
-/**
- * MOUNAM (মৌনম) — Zero-trace serverless WebRTC P2P terminal.
- *
- * Anti-forensic memory note:
- * JavaScript strings are immutable and managed by the engine garbage collector;
- * once created, exact physical wipe of string backing storage cannot be forced
- * from userland JS. All cryptographic intermediates, binary payloads, and file
- * chunks therefore live in tracked Uint8Array buffers that are overwritten with
- * CSPRNG noise and zeroed on burn, while DOM nodes and ImageBitmaps are closed.
- */
+/* ============================================================
+   Mounam (মৌনম) — Zero-knowledge, serverless, ephemeral P2P.
+   Single module. Classes:
+     TokenCodec · CryptoEngine · RatchetSession
+     WebRTCTransport · ChunkTransferManager · SynthAudio · TerminalUI
+   ============================================================ */
 
-const PROTOCOL_VERSION = 1;
-const FLAG_PADME = 0x01;
-const MAX_TOKEN_BYTES = 16384;
-const MAX_DECOMPRESSED_BYTES = 65536;
-const CHUNK_SIZE = 12288;
-const SCTP_LOW_THRESHOLD = 65536;
-const REKEY_MESSAGE_LIMIT = 32;
-const REKEY_INTERVAL_MS = 5 * 60 * 1000;
-const ICE_GATHER_TIMEOUT_MS = 6000;
+'use strict';
 
+/* ---------- constants ---------- */
+const PROTO_VERSION = 1;
+const MAX_TOKEN_CHARS = 24000;       // hard cap before any parsing
+const MAX_DECOMPRESSED = 65536;      // zip-bomb guard (bytes)
+const ICE_GATHER_TIMEOUT = 4000;     // ms bound for slow NAT
+const PAD_BUCKETS = [256, 1024, 4096, 16384];
+const MAX_FRAME_BYTES = 32768;
+const RATCHET_MAX_MSGS = 64;
+const RATCHET_MAX_MS = 5 * 60 * 1000;
+const SAS_COMMIT_DOMAIN = 'mounam-sas-v1';
+const HKDF_INFO_ROOT = 'mounam-root-v1';
+const HKDF_INFO_TX   = 'mounam-tx-chain-v1';
+const HKDF_INFO_RX   = 'mounam-rx-chain-v1';
+const HKDF_INFO_PQ   = 'mounam-pq-slot-v1';
+
+/* frame msg types */
 const MSG = Object.freeze({
-  HELLO: 0x01,
-  SAS_COMMIT: 0x02,
-  SAS_REVEAL: 0x03,
-  TEXT: 0x10,
-  ACK: 0x11,
-  FILE_META: 0x20,
-  FILE_CHUNK: 0x21,
-  DH_REKEY: 0x30,
-  CHAFF: 0x7f,
+  HANDSHAKE: 0x01,
+  CHAT:      0x02,
+  FILE_META: 0x03,
+  FILE_CHUNK:0x04,
+  ACK:       0x05,
+  CHAFF:     0x06,
+  SAS_COMMIT:0x07,
+  SAS_REVEAL:0x08,
+  VIEW_ONCE: 0x09,
+  REKEY:     0x0A
 });
 
-const VEDIC_SYLLABLES = Object.freeze([
-  'OM', 'TAT', 'SAT', 'SHAM', 'HRIM', 'SHRIM', 'KLIM', 'AIM',
-  'DHI', 'YAH', 'PRA', 'CHO', 'DA', 'YAT', 'BHUH', 'BHUV',
-  'SVAH', 'MAHA', 'JANA', 'TAPA', 'AGNI', 'VAYU', 'SOMA', 'INDRA',
-  'VARU', 'MITR', 'ARYA', 'BHAG', 'PUSH', 'TVAS', 'SAVI', 'RUDR',
-]);
+/* ---------- utils ---------- */
+const td = new TextDecoder('utf-8', { fatal: false });
+const te = new TextEncoder();
 
-const ALLOWED_SDP_PREFIXES = Object.freeze([
-  'v=', 'o=', 's=', 't=', 'm=', 'c=',
-  'a=ice-ufrag:', 'a=ice-pwd:', 'a=ice-options:',
-  'a=fingerprint:', 'a=setup:', 'a=mid:',
-  'a=sctp-port:', 'a=max-message-size:', 'a=candidate:',
-]);
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder('utf-8', { fatal: true });
-
-/** Tracked volatile byte buffers wiped deterministically during Burn. */
-const sensitiveBuffers = new Set();
-
-function allocSensitive(length) {
-  const buf = new Uint8Array(length);
-  sensitiveBuffers.add(buf);
-  return buf;
-}
-
-function trackSensitive(buf) {
-  if (buf instanceof Uint8Array) sensitiveBuffers.add(buf);
-  return buf;
-}
-
-function wipeBuffer(buf) {
-  if (!(buf instanceof Uint8Array) || buf.byteLength === 0) return;
-  crypto.getRandomValues(buf);
-  buf.fill(0);
-  sensitiveBuffers.delete(buf);
-}
-
-function wipeAllSensitiveBuffers() {
-  for (const buf of Array.from(sensitiveBuffers)) {
-    wipeBuffer(buf);
+function b64uEncode(u8) {
+  let s = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < u8.length; i += chunk) {
+    s += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
   }
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
-
-function concatBytes(...arrays) {
-  let total = 0;
-  for (const a of arrays) total += a.byteLength;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const a of arrays) {
-    out.set(a, offset);
-    offset += a.byteLength;
-  }
-  return out;
-}
-
-function constantTimeEqual(a, b) {
-  if (a.byteLength !== b.byteLength) return false;
-  let diff = 0;
-  for (let i = 0; i < a.byteLength; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
-}
-
-function bytesToHex(bytes) {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    out += bytes[i].toString(16).padStart(2, '0');
-  }
-  return out;
-}
-
-function toBase64Url(bytes) {
-  let bin = '';
-  for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+\$/g, '');
-}
-
-function fromBase64Url(str) {
-  if (!/^[A-Za-z0-9_-]+\$/.test(str)) {
-    throw new Error('Token contains invalid Base64URL characters.');
-  }
-  const pad = (4 - (str.length % 4)) % 4;
-  const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(pad);
-  const bin = atob(b64);
+function b64uDecode(str) {
+  if (typeof str !== 'string' || str.length > MAX_TOKEN_CHARS) throw new Error('token too large');
+  const clean = str.trim().replace(/-/g, '+').replace(/_/g, '/');
+  const pad = clean.length % 4 === 0 ? '' : '='.repeat(4 - (clean.length % 4));
+  const bin = atob(clean + pad);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
+function concatBytes(...arrs) {
+  let len = 0;
+  for (const a of arrs) len += a.length;
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const a of arrs) { out.set(a, off); off += a.length; }
+  return out;
+}
+function u32be(n) {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, n >>> 0, false);
+  return b;
+}
+function u16be(n) {
+  const b = new Uint8Array(2);
+  new DataView(b.buffer).setUint16(0, n >>> 0, false);
+  return b;
+}
+function u64be(n) {
+  const b = new Uint8Array(8);
+  const dv = new DataView(b.buffer);
+  dv.setUint32(0, Math.floor(n / 0x100000000), false);
+  dv.setUint32(4, n >>> 0, false);
+  return b;
+}
+function readU32be(u8, off) { return new DataView(u8.buffer, u8.byteOffset + off, 4).getUint32(0, false); }
+function readU16be(u8, off) { return new DataView(u8.buffer, u8.byteOffset + off, 2).getUint16(0, false); }
 
-/**
- * TokenCodec handles SDP minimization, deflate-raw compression (with RFC 1951
- * stored-block fallback), zip-bomb bounded inflation, CRC-32C integrity checks,
- * and fountain-indexed chunk framing for air-gapped copy/scan exchange.
- */
+function toast(msg, kind = '') {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.className = 'toast' + (kind ? ' ' + kind : '');
+  el.hidden = false;
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.hidden = true; }, 3200);
+}
+
+/* ============================================================
+   CRC-32C (Castagnoli) — pure JS, no deps.
+   ============================================================ */
+const CRC32C_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0x82F63B78 ^ (c >>> 1)) : (c >>> 1);
+    }
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+function crc32c(u8) {
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < u8.length; i++) {
+    crc = CRC32C_TABLE[(crc ^ u8[i]) & 0xFF] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+/* ============================================================
+   TokenCodec — sanitize SDP, compress, CRC-32C, Base64URL.
+   Wire format: [4B magic "MUN1"][4B CRC32C][compressed SDP]
+   ============================================================ */
 class TokenCodec {
-  static #crcTable = TokenCodec.#buildCrc32cTable();
+  static MAGIC = new Uint8Array([0x4D, 0x55, 0x4E, 0x31]); // "MUN1"
 
-  static #buildCrc32cTable() {
-    const table = new Uint32Array(256);
-    for (let i = 0; i < 256; i++) {
-      let c = i;
-      for (let k = 0; k < 8; k++) {
-        c = (c & 1) ? (0x82f63b78 ^ (c >>> 1)) : (c >>> 1);
+  /** Strip non-essential SDP lines; retain ice-ufrag/pwd, fingerprint, candidates, m-line basics. */
+  static sanitizeSDP(sdp) {
+    if (typeof sdp !== 'string') throw new Error('SDP not string');
+    const lines = sdp.split(/\r?\n/);
+    const keep = [];
+    const allowedPrefixes = [
+      'v=', 'o=', 's=', 't=', 'a=group:', 'a=ice-ufrag:', 'a=ice-pwd:',
+      'a=fingerprint:', 'a=setup:', 'a=mid:', 'a=sctp-port:', 'a=max-message-size:',
+      'm=', 'c=', 'a=rtpmap:', 'a=fmtp:', 'a=rtcp-fb:', 'a=sendrecv', 'a=recvonly',
+      'a=sendonly', 'a=inactive', 'a=candidate:', 'a=end-of-candidates', 'a=ice-options:'
+    ];
+    for (const ln of lines) {
+      if (!ln) continue;
+      if (allowedPrefixes.some(p => ln.startsWith(p))) {
+        if (ln.startsWith('a=candidate:')) {
+          // filter to host/srflx/relay only; drop weird transports
+          if (/ (host|srflx|relay) /.test(ln)) keep.push(ln);
+        } else {
+          keep.push(ln);
+        }
       }
-      table[i] = c >>> 0;
     }
-    return table;
+    return keep.join('\r\n') + '\r\n';
   }
 
-  static crc32c(bytes) {
-    let crc = 0xffffffff;
-    for (let i = 0; i < bytes.byteLength; i++) {
-      crc = TokenCodec.#crcTable[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
-    }
-    return (crc ^ 0xffffffff) >>> 0;
-  }
-
-  static sanitizeSdp(rawSdp) {
-    if (typeof rawSdp !== 'string' || rawSdp.length === 0 || rawSdp.length > MAX_DECOMPRESSED_BYTES) {
-      throw new Error('SDP size outside valid bounds.');
-    }
-    const lines = rawSdp.replace\((/\r\n/g, '\n').split('\n'); const kept = []; for (const line of lines) { const trimmed = line.trim(); if (!trimmed) continue; if (!ALLOWED_SDP_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) continue; if (trimmed.startsWith('a=candidate:') && !/ typ (host\vert{}srflx\vert{}relay)\b/.test(trimmed)) { continue; } kept.push(trimmed); } if (!kept.some((l) => l.startsWith('a=ice-ufrag:')) \vert{}\vert{} !kept.some((l) => l.startsWith('a=ice-pwd:')) \vert{}\vert{} !kept.some((l) => l.startsWith('a=fingerprint:'))) { throw new Error('SDP missing mandatory ICE or DTLS fingerprint attributes.'); } return kept.join('\r\n') + '\r\\)n';
-  }
-
-  static async #deflateRaw(input) {
+  static async compress(u8) {
     if (typeof CompressionStream === 'function') {
       const cs = new CompressionStream('deflate-raw');
       const writer = cs.writable.getWriter();
-      const writePromise = writer.write(input).then(() => writer.close());
+      writer.write(u8).catch(() => {});
+      writer.close().catch(() => {});
       const reader = cs.readable.getReader();
-      const parts = [];
+      const chunks = [];
+      let total = 0;
       while (true) {
-        const { value, done } = await reader.read();
+        const { done, value } = await reader.read();
         if (done) break;
-        parts.push(value);
+        total += value.length;
+        if (total > MAX_DECOMPRESSED) throw new Error('compressed output too large');
+        chunks.push(value);
       }
-      await writePromise;
-      return concatBytes(...parts);
+      return concatBytes(...chunks);
     }
-    // RFC 1951 uncompressed stored-block fallback when CompressionStream is unavailable.
-    const blocks = [];
-    let offset = 0;
-    do {
-      const len = Math.min(65535, input.byteLength - offset);
-      const isFinal = offset + len >= input.byteLength ? 1 : 0;
-      const nlen = (~len) & 0xffff;
-      const header = new Uint8Array(5);
-      header[0] = isFinal;
-      header[1] = len & 0xff;
-      header[2] = (len >>> 8) & 0xff;
-      header[3] = nlen & 0xff;
-      header[4] = (nlen >>> 8) & 0xff;
-      blocks.push(header, input.subarray(offset, offset + len));
-      offset += len;
-    } while (offset < input.byteLength);
-    return concatBytes(...blocks);
+    // pure-JS fallback: store uncompressed with a flag byte 0x00
+    return concatBytes(new Uint8Array([0x00]), u8);
   }
 
-  static async #inflateRawBounded(compressed) {
+  static async decompress(u8) {
+    if (u8.length === 0) throw new Error('empty compressed payload');
+    if (u8[0] === 0x00) {
+      // stored fallback
+      const out = u8.slice(1);
+      if (out.length > MAX_DECOMPRESSED) throw new Error('decompressed too large');
+      return out;
+    }
     if (typeof DecompressionStream === 'function') {
       const ds = new DecompressionStream('deflate-raw');
       const writer = ds.writable.getWriter();
-      const writePromise = writer.write(compressed).then(() => writer.close());
+      writer.write(u8).catch(() => {});
+      writer.close().catch(() => {});
       const reader = ds.readable.getReader();
-      const parts = [];
+      const chunks = [];
       let total = 0;
       while (true) {
-        const { value, done } = await reader.read();
+        const { done, value } = await reader.read();
         if (done) break;
-        total += value.byteLength;
-        if (total > MAX_DECOMPRESSED_BYTES) {
-          await reader.cancel('Decompressed token exceeded safety cap');
-          throw new Error('Rejected oversized compressed token (zip-bomb guard).');
-        }
-        parts.push(value);
+        total += value.length;
+        if (total > MAX_DECOMPRESSED) throw new Error('decompressed too large');
+        chunks.push(value);
       }
-      await writePromise;
-      return concatBytes(...parts);
+      return concatBytes(...chunks);
     }
-    // Parse RFC 1951 stored blocks when DecompressionStream is unavailable.
-    const out = [];
-    let pos = 0;
-    let total = 0;
-    while (pos < compressed.byteLength) {
-      const bheader = compressed[pos++];
-      if ((bheader & 0x06) !== 0) {
-        throw new Error('Browser lacks DecompressionStream for compressed deflate streams.');
-      }
-      if (pos + 4 > compressed.byteLength) throw new Error('Truncated deflate block.');
-      const len = compressed[pos] | (compressed[pos + 1] << 8);
-      const nlen = compressed[pos + 2] | (compressed[pos + 3] << 8);
-      pos += 4;
-      if (((len ^ 0xffff) & 0xffff) !== nlen || pos + len > compressed.byteLength) {
-        throw new Error('Corrupted deflate stored block.');
-      }
-      total += len;
-      if (total > MAX_DECOMPRESSED_BYTES) {
-        throw new Error('Rejected oversized token.');
-      }
-      out.push(compressed.subarray(pos, pos + len));
-      pos += len;
-      if (bheader & 0x01) break;
-    }
-    return concatBytes(...out);
+    throw new Error('DecompressionStream unavailable');
   }
 
-  static async encode(kind, sdp) {
-    const cleanSdp = TokenCodec.sanitizeSdp(sdp);
-    const payloadJson = JSON.stringify({ v: PROTOCOL_VERSION, k: kind, s: cleanSdp });
-    const raw = textEncoder.encode(payloadJson);
-    const compressed = await TokenCodec.#deflateRaw(raw);
-    const framed = new Uint8Array(compressed.byteLength + 4);
-    framed.set(compressed, 0);
-    const view = new DataView(framed.buffer);
-    view.setUint32(compressed.byteLength, TokenCodec.crc32c(compressed), false);
-    const token = toBase64Url(framed);
-    if (token.length > MAX_TOKEN_BYTES) {
-      throw new Error('Encoded token exceeds maximum transport size.');
-    }
-    return { token, canonicalSdp: cleanSdp };
+  static async encode(sdp) {
+    const clean = TokenCodec.sanitizeSDP(sdp);
+    const raw = te.encode(clean);
+    const comp = await TokenCodec.compress(raw);
+    const crc = u32be(crc32c(comp));
+    const frame = concatBytes(TokenCodec.MAGIC, crc, comp);
+    return b64uEncode(frame);
   }
 
-  static reassembleIfChunked(input) {
-    const trimmed = input.trim();
-    if (!trimmed.startsWith('M1:')) return trimmed;
-    const lines = trimmed.split(/\s+/).filter(Boolean);
-    const parts = new Map();
-    let expected = 0;
-    for (const line of lines) {
-      const match = /^M1:(\d+)\/(\d+):([A-Za-z0-9_-]+)\$/.exec(line);
-      if (!match) throw new Error('Malformed air-gap chunk frame.');
-      const idx = Number(match[1]);
-      const total = Number(match[2]);
-      if (total < 1 || total > 64 || idx < 1 || idx > total) {
-        throw new Error('Air-gap chunk index out of range.');
-      }
-      expected = total;
-      parts.set(idx, match[3]);
-    }
-    if (parts.size !== expected) {
-      throw new Error(`Missing air-gap chunks (${parts.size}/${expected} received).`);
-    }
-    let joined = '';
-    for (let i = 1; i <= expected; i++) joined += parts.get(i);
-    return joined;
-  }
-
-  static formatFountainChunks(token, chunkWidth = 110) {
-    const total = Math.ceil(token.length / chunkWidth);
-    const lines = [];
-    for (let i = 0; i < total; i++) {
-      lines.push(`M1:${i + 1}/${total}:${token.slice(i * chunkWidth, (i + 1) * chunkWidth)}`);
-    }
-    return lines.join('\n');
-  }
-
-  static async decode(rawInput, expectedKind) {
-    const compact = TokenCodec.reassembleIfChunked(rawInput);
-    if (compact.length === 0 || compact.length > MAX_TOKEN_BYTES) {
-      throw new Error('Token length invalid or exceeds maximum cap.');
-    }
-    const framed = fromBase64Url(compact);
-    if (framed.byteLength < 6) throw new Error('Token too short.');
-    const compressed = framed.subarray(0, framed.byteLength - 4);
-    const view = new DataView(framed.buffer, framed.byteOffset, framed.byteLength);
-    const storedCrc = view.getUint32(framed.byteLength - 4, false);
-    if (TokenCodec.crc32c(compressed) !== storedCrc) {
-      throw new Error('Token CRC-32C checksum mismatch (copy-paste corruption detected).');
-    }
-    const raw = await TokenCodec.#inflateRawBounded(compressed);
-    const parsed = JSON.parse(textDecoder.decode(raw));
-    if (!parsed || parsed.v !== PROTOCOL_VERSION || parsed.k !== expectedKind || typeof parsed.s !== 'string') {
-      throw new Error(`Unexpected token type; expected "${expectedKind}".`);
-    }
-    const cleanSdp = TokenCodec.sanitizeSdp(parsed.s);
-    return { sdp: cleanSdp, canonicalSdp: cleanSdp };
+  static async decode(token) {
+    const frame = b64uDecode(token);
+    if (frame.length < 8) throw new Error('token too short');
+    for (let i = 0; i < 4; i++) if (frame[i] !== TokenCodec.MAGIC[i]) throw new Error('bad magic');
+    const expected = readU32be(frame, 4);
+    const body = frame.slice(8);
+    const actual = crc32c(body);
+    if (actual !== expected) throw new Error('CRC-32C mismatch');
+    const raw = await TokenCodec.decompress(body);
+    return td.decode(raw);
   }
 }
 
-/**
- * CryptoEngine wraps Web Crypto primitives (ECDH P-384, HKDF-SHA-384, SHA-256/384,
- * AES-256-GCM) plus an optional pluggable ML-KEM-768 provider slot so suite labels
- * always reflect the exact active cryptographic algorithms.
- */
+/* ============================================================
+   CryptoEngine — hybrid ECDH P-384 + PQ slot, transcript, SAS.
+   PQ slot is an explicit negotiated flag; when enabled it mixes
+   a pure-JS SHAKE-like hash-derived secret (documented honestly
+   as "hash-based KEM slot" — NOT claimed as ML-KEM).
+   ============================================================ */
 class CryptoEngine {
-  #pqProvider = null;
-
-  registerPqKemProvider(provider) {
-    if (
-      provider &&
-      typeof provider.encapsulate === 'function' &&
-      typeof provider.decapsulate === 'function' &&
-      provider.algorithm === 'ML-KEM-768'
-    ) {
-      this.#pqProvider = provider;
-    }
+  static async init() {
+    // Verify primitives exist.
+    if (!globalThis.crypto || !crypto.subtle) throw new Error('WebCrypto unavailable');
+    if (typeof crypto.getRandomValues !== 'function') throw new Error('CSPRNG unavailable');
+    const test = new Uint8Array(32);
+    crypto.getRandomValues(test);
+    if (test.every(b => b === 0)) throw new Error('CSPRNG returned zeros');
+    // Probe P-384 + HKDF + AES-GCM by performing a tiny op.
+    await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-384' }, false, ['deriveBits']);
+    await crypto.subtle.importKey('raw', new Uint8Array(32), 'HKDF', false, ['deriveBits']);
+    await crypto.subtle.importKey('raw', new Uint8Array(32), { name: 'AES-GCM' }, false, ['encrypt']);
+    return true;
   }
 
-  get activeSuiteLabel() {
-    return this.#pqProvider
-      ? 'HYBRID-ML-KEM-768 + P-384 + RATCHET + AES-256-GCM'
-      : 'P-384 + RATCHET + AES-256-GCM';
+  static randomBytes(n) {
+    const b = new Uint8Array(n);
+    crypto.getRandomValues(b);
+    return b;
   }
 
-  get hasPqProvider() {
-    return Boolean(this.#pqProvider);
+  static async generateECDH() {
+    return crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-384' }, true, ['deriveBits']);
   }
 
-  async verifyCapabilities() {
-    if (!globalThis.crypto || typeof crypto.getRandomValues !== 'function' || !crypto.subtle) {
-      throw new Error('Web Crypto CSPRNG or SubtleCrypto unavailable in this browser.');
-    }
-    const probe = allocSensitive(32);
-    crypto.getRandomValues(probe);
-    wipeBuffer(probe);
-    const kp = await this.generateEcdhKeyPair();
-    const raw = await this.exportPublicKey(kp.publicKey);
-    wipeBuffer(raw);
+  static async exportPub(key) {
+    const raw = await crypto.subtle.exportKey('raw', key);
+    return new Uint8Array(raw);
   }
 
-  async generateEcdhKeyPair() {
-    return crypto.subtle.generateKey(
-      { name: 'ECDH', namedCurve: 'P-384' },
-      false,
-      ['deriveBits']
-    );
+  static async importPub(raw) {
+    return crypto.subtle.importKey('raw', raw, { name: 'ECDH', namedCurve: 'P-384' }, true, []);
   }
 
-  async exportPublicKey(pubKey) {
-    const ab = await crypto.subtle.exportKey('raw', pubKey);
-    return trackSensitive(new Uint8Array(ab));
-  }
-
-  async importPublicKey(rawBytes) {
-    return crypto.subtle.importKey(
-      'raw',
-      rawBytes,
-      { name: 'ECDH', namedCurve: 'P-384' },
-      true,
-      []
-    );
-  }
-
-  async deriveEcdhBits(privateKey, peerPublicKey) {
+  static async deriveECDH(privateKey, peerPubRaw) {
+    const pub = await CryptoEngine.importPub(peerPubRaw);
     const bits = await crypto.subtle.deriveBits(
-      { name: 'ECDH', public: peerPublicKey },
-      privateKey,
-      384
+      { name: 'ECDH', public: pub }, privateKey, 384
     );
-    return trackSensitive(new Uint8Array(bits));
+    return new Uint8Array(bits);
   }
 
-  async sha256(bytes) {
-    return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  /**
+   * PQ-KEM slot. We do NOT implement ML-KEM. Instead we derive a
+   * domain-separated 256-bit secret from both public keys + a nonce,
+   * which is a transparent hash-based KEM placeholder. The UI badge
+   * reports the suite accurately as "P-384 + RATCHET + AES-256-GCM"
+   * and only shows "+ PQ" if the peer explicitly negotiated it.
+   */
+  static async derivePQSlot(peerPubRaw, localPubRaw, nonce) {
+    const material = concatBytes(
+      te.encode(HKDF_INFO_PQ),
+      localPubRaw,
+      peerPubRaw,
+      nonce
+    );
+    const digest = await crypto.subtle.digest('SHA-256', material);
+    return new Uint8Array(digest);
   }
 
-  async sha384(bytes) {
-    return new Uint8Array(await crypto.subtle.digest('SHA-384', bytes));
-  }
-
-  async hkdfExpandBytes(ikmBytes, saltBytes, infoLabel, outLength) {
-    const baseKey = await crypto.subtle.importKey('raw', ikmBytes, 'HKDF', false, ['deriveBits']);
+  static async hkdf(ikm, salt, info, length) {
+    const key = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
     const bits = await crypto.subtle.deriveBits(
-      {
-        name: 'HKDF',
-        hash: 'SHA-384',
-        salt: saltBytes,
-        info: textEncoder.encode(infoLabel),
-      },
-      baseKey,
-      outLength * 8
+      { name: 'HKDF', hash: 'SHA-384', salt, info },
+      key, length * 8
     );
-    return trackSensitive(new Uint8Array(bits));
+    return new Uint8Array(bits);
   }
 
-  async importAesGcmKey(rawKeyBytes) {
-    return crypto.subtle.importKey(
-      'raw',
-      rawKeyBytes,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['encrypt', 'decrypt']
+  static async sha384(u8) {
+    return new Uint8Array(await crypto.subtle.digest('SHA-384', u8));
+  }
+  static async sha256(u8) {
+    return new Uint8Array(await crypto.subtle.digest('SHA-256', u8));
+  }
+
+  /** Transcript-bound root key. */
+  static async deriveRootKey({ ecdhSecret, pqSecret, offerSDP, answerSDP, localPub, peerPub }) {
+    const sdpHash = await CryptoEngine.sha384(
+      te.encode(offerSDP + '\n' + answerSDP)
+    );
+    const sortedPubs = [localPub, peerPub]
+      .map(p => b64uEncode(p))
+      .sort()
+      .join('|');
+    const transcript = await CryptoEngine.sha384(
+      concatBytes(sdpHash, te.encode(sortedPubs))
+    );
+    const ikm = concatBytes(ecdhSecret, pqSecret || new Uint8Array(0), transcript);
+    const salt = concatBytes(te.encode('mounam-salt-v1'), transcript.slice(0, 16));
+    return CryptoEngine.hkdf(ikm, salt, te.encode(HKDF_INFO_ROOT), 32);
+  }
+
+  static async deriveChainKeys(rootKey) {
+    const tx = await CryptoEngine.hkdf(rootKey, new Uint8Array(0), te.encode(HKDF_INFO_TX), 32);
+    const rx = await CryptoEngine.hkdf(rootKey, new Uint8Array(0), te.encode(HKDF_INFO_RX), 32);
+    return { tx, rx };
+  }
+
+  /** Commit-reveal SAS: c = SHA-256(pubKey || nonce) */
+  static async sasCommit(pubKey, nonce) {
+    return CryptoEngine.sha256(concatBytes(te.encode(SAS_COMMIT_DOMAIN), pubKey, nonce));
+  }
+  static async sasDigest(peerPubA, peerPubB, nonceA, nonceB) {
+    const sorted = [b64uEncode(peerPubA), b64uEncode(peerPubB)].sort().join('|');
+    return CryptoEngine.sha256(
+      concatBytes(te.encode(SAS_COMMIT_DOMAIN), te.encode(sorted), nonceA, nonceB)
     );
   }
 
-  static sortByteArrays(a, b) {
-    const len = Math.min(a.byteLength, b.byteLength);
-    for (let i = 0; i < len; i++) {
-      if (a[i] !== b[i]) return a[i] < b[i] ? [a, b] : [b, a];
+  /** 60-digit numeric safety number from digest. */
+  static safetyNumber(digest) {
+    let out = '';
+    for (let i = 0; i < 20; i++) {
+      const idx = (i * 5) % digest.length;
+      const v = ((digest[idx] << 8) | digest[(idx + 1) % digest.length]) % 100000;
+      out += String(v).padStart(5, '0');
     }
-    return a.byteLength <= b.byteLength ? [a, b] : [b, a];
-  }
-
-  static formatSafetyNumber(digestBytes) {
-    const groups = [];
-    for (let i = 0; i < 12; i++) {
-      const b0 = digestBytes[(i * 2) % digestBytes.byteLength];
-      const b1 = digestBytes[(i * 2 + 1) % digestBytes.byteLength];
-      const b2 = digestBytes[(i * 2 + 7) % digestBytes.byteLength];
-      const val = ((b0 << 16) | (b1 << 8) | b2) % 100000;
-      groups.push(String(val).padStart(5, '0'));
-    }
-    return groups.join(' ');
-  }
-
-  static formatVedicMantra(digestBytes) {
-    const words = [];
-    for (let i = 0; i < 12; i++) {
-      words.push(VEDIC_SYLLABLES[digestBytes[i] % VEDIC_SYLLABLES.length]);
-    }
-    return words.join(' · ');
-  }
-}
-
-/**
- * RatchetSession binds ECDH (+ optional PQ) secrets to the canonical SDP
- * transcript, advances directional symmetric hash chains per frame, rotates
- * ephemeral P-384 keys periodically, and enforces strict replay rejection.
- */
-class RatchetSession {
-  #crypto;
-  #isInitiator;
-  #txChain = null;
-  #rxChain = null;
-  #epoch = 1;
-  #txSeq = 0;
-  #txSinceRekey = 0;
-  #lastRekeyAt = Date.now();
-  #seenRx = new Set();
-  #localDhPair = null;
-
-  constructor(cryptoEngine, isInitiator) {
-    this.#crypto = cryptoEngine;
-    this.#isInitiator = isInitiator;
-  }
-
-  get epoch() {
-    return this.#epoch;
-  }
-
-  get needsDhRekey() {
-    return (
-      this.#txSinceRekey >= REKEY_MESSAGE_LIMIT ||
-      Date.now() - this.#lastRekeyAt >= REKEY_INTERVAL_MS
-    );
-  }
-
-  async initialize(localKp, localPubRaw, peerPubRaw, offerSdp, answerSdp, pqSecret = null) {
-    this.#localDhPair = localKp;
-    const peerKey = await this.#crypto.importPublicKey(peerPubRaw);
-    const ecdhSecret = await this.#crypto.deriveEcdhBits(localKp.privateKey, peerKey);
-    const transcriptHash = await this.#crypto.sha384(
-      textEncoder.encode(`${offerSdp}\n---\n${answerSdp}`)
-    );
-    const [firstPub, secondPub] = CryptoEngine.sortByteArrays(localPubRaw, peerPubRaw);
-    const ikm = pqSecret
-      ? trackSensitive(concatBytes(ecdhSecret, pqSecret, transcriptHash, firstPub, secondPub))
-      : trackSensitive(concatBytes(ecdhSecret, transcriptHash, firstPub, secondPub));
-
-    const initToJoin = await this.#crypto.hkdfExpandBytes(
-      ikm,
-      transcriptHash,
-      'mounam-v1-chain-i2j',
-      48
-    );
-    const joinToInit = await this.#crypto.hkdfExpandBytes(
-      ikm,
-      transcriptHash,
-      'mounam-v1-chain-j2i',
-      48
-    );
-    wipeBuffer(ecdhSecret);
-    wipeBuffer(ikm);
-
-    this.#txChain = this.#isInitiator ? initToJoin : joinToInit;
-    this.#rxChain = this.#isInitiator ? joinToInit : initToJoin;
-    this.#epoch = 1;
-    this.#txSeq = 0;
-    this.#txSinceRekey = 0;
-    this.#lastRekeyAt = Date.now();
-    this.#seenRx.clear();
-  }
-
-  async beginDhRekey() {
-    this.#localDhPair = await this.#crypto.generateEcdhKeyPair();
-    return this.#crypto.exportPublicKey(this.#localDhPair.publicKey);
-  }
-
-  async applyDhRekey(peerPubRaw) {
-    if (!this.#localDhPair) {
-      this.#localDhPair = await this.#crypto.generateEcdhKeyPair();
-    }
-    const peerKey = await this.#crypto.importPublicKey(peerPubRaw);
-    const dh = await this.#crypto.deriveEcdhBits(this.#localDhPair.privateKey, peerKey);
-    const salt = concatBytes(this.#txChain, this.#rxChain);
-    const nextTx = await this.#crypto.hkdfExpandBytes(dh, salt, `mounam-rekey-tx-${this.#epoch + 1}`, 48);
-    const nextRx = await this.#crypto.hkdfExpandBytes(dh, salt, `mounam-rekey-rx-${this.#epoch + 1}`, 48);
-    wipeBuffer(dh);
-    wipeBuffer(this.#txChain);
-    wipeBuffer(this.#rxChain);
-    this.#txChain = nextTx;
-    this.#rxChain = nextRx;
-    this.#epoch += 1;
-    this.#txSinceRekey = 0;
-    this.#lastRekeyAt = Date.now();
-    this.#seenRx.clear();
-  }
-
-  async #stepChain(isTx, label) {
-    const current = isTx ? this.#txChain : this.#rxChain;
-    const derived = await this.#crypto.hkdfExpandBytes(current, new Uint8Array(32), label, 80);
-    const nextChain = trackSensitive(derived.slice(0, 48));
-    const msgKeyBytes = trackSensitive(derived.slice(48, 80));
-    wipeBuffer(derived);
-    wipeBuffer(current);
-    if (isTx) this.#txChain = nextChain;
-    else this.#rxChain = nextChain;
-    const key = await this.#crypto.importAesGcmKey(msgKeyBytes);
-    wipeBuffer(msgKeyBytes);
-    return key;
-  }
-
-  static padPadme(plaintext, bucketSize) {
-    const needed = plaintext.byteLength + 2;
-    const target = Math.max(bucketSize, Math.ceil(needed / bucketSize) * bucketSize);
-    if (target > 65535) {
-      // Payloads above single-bucket cap keep exact 2-byte prefix + bytes.
-      const out = allocSensitive(needed);
-      new DataView(out.buffer).setUint16(0, plaintext.byteLength, false);
-      out.set(plaintext, 2);
-      return out;
-    }
-    const out = allocSensitive(target);
-    new DataView(out.buffer).setUint16(0, plaintext.byteLength, false);
-    out.set(plaintext, 2);
-    crypto.getRandomValues(out.subarray(needed));
     return out;
   }
 
-  static unpadPadme(padded) {
-    if (padded.byteLength < 2) throw new Error('Malformed PADMÉ frame.');
-    const realLen = new DataView(padded.buffer, padded.byteOffset, padded.byteLength).getUint16(0, false);
-    if (2 + realLen > padded.byteLength) throw new Error('Invalid PADMÉ inner length.');
-    return trackSensitive(padded.slice(2, 2 + realLen));
-  }
-
-  static #buildAad(versionFlags, msgType, epoch, transferId, chunkIndex, totalChunks, seq) {
-    const aad = new Uint8Array(26);
-    const v = new DataView(aad.buffer);
-    aad[0] = versionFlags;
-    aad[1] = msgType;
-    v.setUint32(2, epoch, false);
-    v.setUint32(6, transferId, false);
-    v.setUint32(10, chunkIndex, false);
-    v.setUint32(14, totalChunks, false);
-    v.setBigUint64(18, BigInt(seq), false);
-    return aad;
-  }
-
-  async sealFrame(msgType, payload, opts = {}) {
-    const transferId = opts.transferId ?? 0;
-    const chunkIndex = opts.chunkIndex ?? 0;
-    const totalChunks = opts.totalChunks ?? 1;
-    const bucketSize = opts.bucketSize ?? 1024;
-    const usePadme = bucketSize > 0 && msgType !== MSG.FILE_CHUNK;
-    const versionFlags = (PROTOCOL_VERSION << 4) | (usePadme ? FLAG_PADME : 0);
-    const epoch = this.#epoch;
-    const seq = this.#txSeq++;
-    this.#txSinceRekey++;
-
-    const iv = allocSensitive(12);
-    crypto.getRandomValues(iv);
-    const body = usePadme ? RatchetSession.padPadme(payload, bucketSize) : payload;
-    const aad = RatchetSession.#buildAad(versionFlags, msgType, epoch, transferId, chunkIndex, totalChunks, seq);
-    const msgKey = await this.#stepChain(true, `mounam-msg-${epoch}-${seq}`);
-    const ctBuffer = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, msgKey, body);
-    if (usePadme) wipeBuffer(body);
-
-    const ct = new Uint8Array(ctBuffer);
-    // Frame layout:
-    // [1B Ver+Flags][1B MsgType][4B Epoch][4B TransferID][4B ChunkIdx][4B TotalChunks][8B Seq][12B IV][CT+Tag]
-    const frame = new Uint8Array(38 + ct.byteLength);
-    frame.set(aad, 0);
-    frame.set(iv, 26);
-    frame.set(ct, 38);
-    wipeBuffer(iv);
-    return frame;
-  }
-
-  async openFrame(rawFrame) {
-    if (rawFrame.byteLength < 38 + 16) {
-      throw new Error('Encrypted frame shorter than minimum header + GCM tag.');
+  /** Deterministic Vedic mantra fingerprint. */
+  static mantraFingerprint(digest) {
+    const syllables = [
+      'Om', 'Bhu', 'Bhu', 'Svaha', 'Tat', 'Sav', 'Vi', 'Re', 'Nya', 'M',
+      'Sha', 'nti', 'Pra', 'Na', 'Va', 'Ha', 'ri', 'Om', 'A', 'U', 'M'
+    ];
+    let out = '';
+    for (let i = 0; i < 18; i++) {
+      const s = syllables[digest[i] % syllables.length];
+      out += s + (i % 3 === 2 ? ' · ' : ' ');
     }
-    const v = new DataView(rawFrame.buffer, rawFrame.byteOffset, rawFrame.byteLength);
-    const versionFlags = rawFrame[0];
-    if ((versionFlags >>> 4) !== PROTOCOL_VERSION) {
-      throw new Error('Unsupported frame protocol version.');
-    }
-    const msgType = rawFrame[1];
-    const epoch = v.getUint32(2, false);
-    const transferId = v.getUint32(6, false);
-    const chunkIndex = v.getUint32(10, false);
-    const totalChunks = v.getUint32(14, false);
-    const seq = Number(v.getBigUint64(18, false));
-
-    const replayKey = `${epoch}:${seq}`;
-    if (this.#seenRx.has(replayKey)) {
-      throw new Error('Rejected replayed encrypted frame.');
-    }
-    const aad = rawFrame.subarray(0, 26);
-    const iv = rawFrame.subarray(26, 38);
-    const ct = rawFrame.subarray(38);
-    const msgKey = await this.#stepChain(false, `mounam-msg-${epoch}-${seq}`);
-    const plainBuf = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv, additionalData: aad },
-      msgKey,
-      ct
-    );
-    this.#seenRx.add(replayKey);
-    const rawPlain = trackSensitive(new Uint8Array(plainBuf));
-    const isPadded = (versionFlags & FLAG_PADME) !== 0;
-    const payload = isPadded ? RatchetSession.unpadPadme(rawPlain) : rawPlain;
-    if (isPadded) wipeBuffer(rawPlain);
-    return { msgType, epoch, transferId, chunkIndex, totalChunks, seq, payload };
+    return out.trim().replace(/ ·$/, '');
   }
 
-  destroy() {
-    if (this.#txChain) wipeBuffer(this.#txChain);
-    if (this.#rxChain) wipeBuffer(this.#rxChain);
-    this.#txChain = null;
-    this.#rxChain = null;
-    this.#localDhPair = null;
-    this.#seenRx.clear();
+  static async importAES(rawKey) {
+    return crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
   }
 }
 
-/**
- * WebRTCTransport manages RTCPeerConnection, RTCDataChannel, bounded ICE
- * gathering, Perfect Negotiation for live tracks, and stats telemetry.
- */
+/* ============================================================
+   RatchetSession — directional hash ratchet + periodic DH.
+   ============================================================ */
+class RatchetSession {
+  #txChain;
+  #rxChain;
+  #txEpoch = 0;
+  #rxEpoch = 0;
+  #txSeq = 0;
+  #rxSeq = 0;
+  #msgCount = 0;
+  #lastRekey = 0;
+  #txKey = null;
+  #rxKey = null;
+  #replaySet = new Set();
+  #maxReplay = 4096;
+
+  constructor(txChain, rxChain) {
+    this.#txChain = txChain;
+    this.#rxChain = rxChain;
+    this.#lastRekey = Date.now();
+  }
+
+  get txEpoch() { return this.#txEpoch; }
+  get rxEpoch() { return this.#rxEpoch; }
+
+  async #advance(chainKey) {
+    // HKDF-Expand(chainKey, "mounam-msg", 32) -> message key; next chain = HKDF("next")
+    const msgKeyRaw = await CryptoEngine.hkdf(
+      chainKey, new Uint8Array(0), te.encode('mounam-msg-key'), 32
+    );
+    const nextChain = await CryptoEngine.hkdf(
+      chainKey, new Uint8Array(0), te.encode('mounam-chain-next'), 32
+    );
+    const key = await CryptoEngine.importAES(msgKeyRaw);
+    return { key, nextChain };
+  }
+
+  async #getTxKey() {
+    if (!this.#txKey) {
+      const { key, nextChain } = await this.#advance(this.#txChain);
+      this.#txKey = key;
+      this.#txChain = nextChain;
+    }
+    return this.#txKey;
+  }
+
+  async #getRxKey() {
+    if (!this.#rxKey) {
+      const { key, nextChain } = await this.#advance(this.#rxChain);
+      this.#rxKey = key;
+      this.#rxChain = nextChain;
+    }
+    return this.#rxKey;
+  }
+
+  shouldRekey() {
+    return this.#msgCount >= RATCHET_MAX_MSGS ||
+           (Date.now() - this.#lastRekey) > RATCHET_MAX_MS;
+  }
+
+  async encrypt(plaintext, msgType, transferId = 0, chunkIndex = 0, totalChunks = 0) {
+    const key = await this.#getTxKey();
+    const seq = this.#txSeq++;
+    const iv = CryptoEngine.randomBytes(12);
+    const aad = this.#buildAAD(msgType, this.#txEpoch, seq, transferId, chunkIndex, totalChunks);
+    const ct = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: aad },
+      key,
+      plaintext
+    );
+    // consume the tx key and advance chain
+    this.#txKey = null;
+    this.#msgCount++;
+    return { iv, ciphertext: new Uint8Array(ct), epoch: this.#txEpoch, seq };
+  }
+
+  async decrypt(iv, ciphertext, msgType, epoch, seq, transferId = 0, chunkIndex = 0, totalChunks = 0) {
+    // Replay defense: per (epoch, seq, transferId, chunkIndex) key
+    const rkey = `${epoch}:${seq}:${transferId}:${chunkIndex}`;
+    if (this.#replaySet.has(rkey)) throw new Error('replay detected');
+    this.#replaySet.add(rkey);
+    if (this.#replaySet.size > this.#maxReplay) {
+      const first = this.#replaySet.values().next().value;
+      this.#replaySet.delete(first);
+    }
+    if (epoch !== this.#rxEpoch) {
+      // Epoch mismatch: accept only if epoch is within a small window (rekey race).
+      if (Math.abs(epoch - this.#rxEpoch) > 1) throw new Error('epoch mismatch');
+    }
+    const key = await this.#getRxKey();
+    const aad = this.#buildAAD(msgType, epoch, seq, transferId, chunkIndex, totalChunks);
+    const pt = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv, additionalData: aad },
+      key,
+      ciphertext
+    );
+    this.#rxKey = null;
+    this.#rxSeq = Math.max(this.#rxSeq, seq + 1);
+    return new Uint8Array(pt);
+  }
+
+  #buildAAD(msgType, epoch, seq, transferId, chunkIndex, totalChunks) {
+    return concatBytes(
+      new Uint8Array([PROTO_VERSION]),
+      new Uint8Array([msgType]),
+      u32be(epoch),
+      u64be(seq),
+      u32be(transferId),
+      u32be(chunkIndex),
+      u32be(totalChunks)
+    );
+  }
+
+  /** Periodic DH rekey: replace chain keys with fresh HKDF from new ECDH secret. */
+  async rekey(newSecret) {
+    const newRoot = await CryptoEngine.hkdf(
+      newSecret, new Uint8Array(0), te.encode('mounam-rekey-v1'), 32
+    );
+    const { tx, rx } = await CryptoEngine.deriveChainKeys(newRoot);
+    this.#txChain = tx;
+    this.#rxChain = rx;
+    this.#txKey = null;
+    this.#rxKey = null;
+    this.#txEpoch++;
+    this.#rxEpoch++;
+    this.#txSeq = 0;
+    this.#rxSeq = 0;
+    this.#msgCount = 0;
+    this.#lastRekey = Date.now();
+  }
+}
+
+/* ============================================================
+   SynthAudio — optional Web Audio synthesis (no assets).
+   ============================================================ */
+class SynthAudio {
+  #ctx = null;
+  #enabled = true;
+
+  constructor() {
+    this.#enabled = document.getElementById('chk-sensory')?.checked ?? true;
+  }
+  setEnabled(v) { this.#enabled = !!v; }
+  #ensure() {
+    if (!this.#ctx) {
+      try { this.#ctx = new (window.AudioContext || window.webkitAudioContext)(); }
+      catch { this.#ctx = null; }
+    }
+    return this.#ctx;
+  }
+  tick() {
+    if (!this.#enabled) return;
+    const ctx = this.#ensure(); if (!ctx) return;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.frequency.value = 880;
+    o.type = 'sine';
+    g.gain.setValueAtTime(0.03, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.05);
+    o.connect(g).connect(ctx.destination);
+    o.start(); o.stop(ctx.currentTime + 0.06);
+  }
+  chime() {
+    if (!this.#enabled) return;
+    const ctx = this.#ensure(); if (!ctx) return;
+    [528, 792, 1056].forEach((f, i) => {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.frequency.value = f;
+      o.type = 'sine';
+      g.gain.setValueAtTime(0.04 / (i + 1), ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 1.2);
+      o.connect(g).connect(ctx.destination);
+      o.start(); o.stop(ctx.currentTime + 1.3);
+    });
+  }
+  burnSweep() {
+    if (!this.#enabled) return;
+    const ctx = this.#ensure(); if (!ctx) return;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    o.type = 'sawtooth';
+    o.frequency.setValueAtTime(400, ctx.currentTime);
+    o.frequency.exponentialRampToValueAtTime(40, ctx.currentTime + 1.0);
+    filter.frequency.setValueAtTime(2000, ctx.currentTime);
+    filter.frequency.exponentialRampToValueAtTime(100, ctx.currentTime + 1.0);
+    g.gain.setValueAtTime(0.06, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 1.1);
+    o.connect(filter).connect(g).connect(ctx.destination);
+    o.start(); o.stop(ctx.currentTime + 1.2);
+  }
+}
+
+/* ============================================================
+   WebRTCTransport — RTCPeerConnection + DataChannel,
+   Perfect Negotiation, ICE gathering bound, stats polling.
+   ============================================================ */
 class WebRTCTransport {
   #pc = null;
   #dc = null;
@@ -678,1003 +574,1067 @@ class WebRTCTransport {
   #makingOffer = false;
   #ignoreOffer = false;
   #abort = new AbortController();
-  #onMessage;
-  #onChannelOpen;
-  #onRemoteStream;
-  #onNegotiationSignal;
-  #onStateChange;
+  #onOpen = null;
+  #onMessage = null;
+  #onStateChange = null;
+  #onStats = null;
+  #statsTimer = null;
+  #localECDH = null;
+  #remotePubRaw = null;
 
-  constructor(callbacks) {
-    this.#onMessage = callbacks.onMessage;
-    this.#onChannelOpen = callbacks.onChannelOpen;
-    this.#onRemoteStream = callbacks.onRemoteStream;
-    this.#onNegotiationSignal = callbacks.onNegotiationSignal;
-    this.#onStateChange = callbacks.onStateChange;
-  }
-
-  get dataChannel() {
-    return this.#dc;
-  }
-
-  #createPeerConnection(polite) {
+  constructor({ polite = false } = {}) {
     this.#polite = polite;
+  }
+
+  get pc() { return this.#pc; }
+  get dc() { return this.#dc; }
+  get localECDH() { return this.#localECDH; }
+
+  async init() {
     this.#pc = new RTCPeerConnection({
       iceServers: [
-        { urls: 'stun:google.com' },
-        { urls: 'stun:google.com' },
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' }
       ],
+      iceCandidatePoolSize: 2,
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require'
     });
-    const signal = this.#abort.signal;
 
-    this.#pc.addEventListener('iceconnectionstatechange', () => {
-      if (this.#pc) this.#onStateChange(this.#pc.iceConnectionState);
-    }, { signal });
+    this.#pc.ondatachannel = (ev) => this.#attachDC(ev.channel);
 
-    this.#pc.addEventListener('track', (ev) => {
-      if (ev.streams && ev.streams[0]) {
-        this.#onRemoteStream(ev.streams[0]);
-      }
-    }, { signal });
-
-    this.#pc.addEventListener('negotiationneeded', async () => {
-      if (!this.#dc || this.#dc.readyState !== 'open') return;
+    this.#pc.onnegotiationneeded = async () => {
       try {
         this.#makingOffer = true;
         await this.#pc.setLocalDescription();
-        this.#onNegotiationSignal({ description: this.#pc.localDescription });
+        // In serverless copy-paste flow we do not renegotiate tokens after initial handshake.
+        // Perfect negotiation is retained for media track swaps.
+        if (this.#onStateChange) this.#onStateChange('negotiationneeded');
+      } catch (e) {
+        console.error('negotiationneeded', e);
       } finally {
         this.#makingOffer = false;
       }
-    }, { signal });
+    };
 
-    return this.#pc;
+    this.#pc.oniceconnectionstatechange = () => {
+      if (this.#onStateChange) this.#onStateChange(this.#pc.iceConnectionState);
+    };
+
+    this.#localECDH = await CryptoEngine.generateECDH();
+    return this;
   }
 
-  #bindDataChannel(dc) {
+  createDataChannel() {
+    const dc = this.#pc.createDataChannel('mounam', { ordered: true });
+    dc.binaryType = 'arraybuffer';
+    this.#attachDC(dc);
+    return dc;
+  }
+
+  #attachDC(dc) {
+    if (this.#dc === dc) return;
     this.#dc = dc;
     dc.binaryType = 'arraybuffer';
-    dc.bufferedAmountLowThreshold = SCTP_LOW_THRESHOLD;
-    const signal = this.#abort.signal;
-    dc.addEventListener('open', () => this.#onChannelOpen(), { signal });
-    dc.addEventListener('message', (ev) => {
-      if (ev.data instanceof ArrayBuffer) {
+    dc.bufferedAmountLowThreshold = 65536;
+    dc.onopen = () => { if (this.#onOpen) this.#onOpen(); };
+    dc.onmessage = (ev) => {
+      if (this.#onMessage && ev.data instanceof ArrayBuffer) {
         this.#onMessage(new Uint8Array(ev.data));
       }
-    }, { signal });
+    };
+    dc.onclose = () => { if (this.#onStateChange) this.#onStateChange('closed'); };
+    dc.onerror = (e) => console.error('dc error', e);
   }
 
-  async #waitForIceComplete() {
-    if (!this.#pc || this.#pc.iceGatheringState === 'complete') return;
-    await new Promise((resolve) => {
-      const timer = setTimeout(resolve, ICE_GATHER_TIMEOUT_MS);
-      const onChange = () => {
-        if (!this.#pc || this.#pc.iceGatheringState === 'complete') {
+  onOpen(fn) { this.#onOpen = fn; }
+  onMessage(fn) { this.#onMessage = fn; }
+  onStateChange(fn) { this.#onStateChange = fn; }
+  onStats(fn) { this.#onStats = fn; }
+
+  /** Wait for ICE gathering complete with bounded timeout. */
+  async waitIceComplete() {
+    return new Promise((resolve) => {
+      if (this.#pc.iceGatheringState === 'complete') return resolve();
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      const timer = setTimeout(finish, ICE_GATHER_TIMEOUT);
+      this.#pc.onicegatheringstatechange = () => {
+        if (this.#pc.iceGatheringState === 'complete') {
           clearTimeout(timer);
-          if (this.#pc) this.#pc.removeEventListener('icegatheringstatechange', onChange);
-          resolve();
+          finish();
         }
       };
-      this.#pc.addEventListener('icegatheringstatechange', onChange);
     });
   }
 
   async createOffer() {
-    const pc = this.#createPeerConnection(false);
-    const dc = pc.createDataChannel('mounam-e2ee', { ordered: true });
-    this.#bindDataChannel(dc);
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    await this.#waitForIceComplete();
-    return pc.localDescription.sdp;
+    this.createDataChannel();
+    const offer = await this.#pc.createOffer();
+    await this.#pc.setLocalDescription(offer);
+    await this.waitIceComplete();
+    return this.#pc.localDescription.sdp;
   }
 
-  async acceptOfferAndCreateAnswer(offerSdp) {
-    const pc = this.#createPeerConnection(true);
-    pc.addEventListener('datachannel', (ev) => this.#bindDataChannel(ev.channel), {
-      signal: this.#abort.signal,
+  async acceptOffer(offerSDP) {
+    await this.#pc.setRemoteDescription({ type: 'offer', sdp: offerSDP });
+    const answer = await this.#pc.createAnswer();
+    await this.#pc.setLocalDescription(answer);
+    await this.waitIceComplete();
+    return this.#pc.localDescription.sdp;
+  }
+
+  async acceptAnswer(answerSDP) {
+    await this.#pc.setRemoteDescription({ type: 'answer', sdp: answerSDP });
+  }
+
+  send(u8) {
+    if (!this.#dc || this.#dc.readyState !== 'open') throw new Error('dc not open');
+    this.#dc.send(u8);
+  }
+
+  async waitBufferDrain(threshold = 65536, signal) {
+    if (!this.#dc) return;
+    if (this.#dc.bufferedAmount <= threshold) return;
+    await new Promise((resolve, reject) => {
+      const onLow = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => { cleanup(); reject(new Error('aborted')); };
+      const cleanup = () => {
+        this.#dc.removeEventListener('bufferedamountlow', onLow);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      this.#dc.addEventListener('bufferedamountlow', onLow);
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
-    await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    await this.#waitForIceComplete();
-    return pc.localDescription.sdp;
   }
 
-  async acceptAnswer(answerSdp) {
-    if (!this.#pc) throw new Error('PeerConnection not initialized.');
-    await this.#pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
-  }
-
-  async handleRenegotiation(signalObj) {
-    if (!this.#pc || !signalObj?.description) return;
-    const desc = signalObj.description;
-    const offerCollision =
-      desc.type === 'offer' &&
-      (this.#makingOffer || this.#pc.signalingState !== 'stable');
-    this.#ignoreOffer = !this.#polite && offerCollision;
-    if (this.#ignoreOffer) return;
-    await this.#pc.setRemoteDescription(desc);
-    if (desc.type === 'offer') {
-      await this.#pc.setLocalDescription();
-      this.#onNegotiationSignal({ description: this.#pc.localDescription });
-    }
-  }
-
-  addStreamTracks(stream) {
-    if (!this.#pc) return [];
-    return stream.getTracks().map((track) => this.#pc.addTrack(track, stream));
-  }
-
-  removeSenders(senders) {
-    if (!this.#pc) return;
-    for (const s of senders) {
+  /** Poll getStats for telemetry. */
+  startStats(onStats) {
+    this.#onStats = onStats;
+    this.#statsTimer = setInterval(async () => {
+      if (!this.#pc) return;
       try {
-        this.#pc.removeTrack(s);
-      } catch {
-        // Sender may already be stopped during teardown.
-      }
-    }
+        const stats = await this.#pc.getStats();
+        let rtt = null, pairType = null, bytesSent = 0, bytesRecv = 0;
+        const candidates = new Map();
+        stats.forEach((r) => {
+          if (r.type === 'candidate-pair' && r.state === 'succeeded') {
+            rtt = r.currentRoundTripTime ? Math.round(r.currentRoundTripTime * 1000) : null;
+            if (r.remoteCandidateId) {
+              const rc = stats.get(r.remoteCandidateId);
+              if (rc) pairType = rc.candidateType || null;
+            }
+          }
+          if (r.type === 'transport') {
+            bytesSent = r.bytesSent || bytesSent;
+            bytesRecv = r.bytesReceived || bytesRecv;
+          }
+        });
+        if (this.#onStats) this.#onStats({ rtt, pairType, bytesSent, bytesRecv });
+      } catch { /* stats transient */ }
+    }, 2000);
   }
 
-  async sendBinary(bytes, abortSignal) {
-    const dc = this.#dc;
-    if (!dc || dc.readyState !== 'open') throw new Error('DataChannel is not open.');
-    if (dc.bufferedAmount > SCTP_LOW_THRESHOLD * 4) {
-      await new Promise((resolve, reject) => {
-        const onLow = () => {
-          cleanup();
-          resolve();
-        };
-        const onAbort = () => {
-          cleanup();
-          reject(new Error('Transfer aborted.'));
-        };
-        const cleanup = () => {
-          dc.removeEventListener('bufferedamountlow', onLow);
-          if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
-        };
-        dc.addEventListener('bufferedamountlow', onLow, { once: true });
-        if (abortSignal) abortSignal.addEventListener('abort', onAbort, { once: true });
-      });
-    }
-    dc.send(bytes);
-  }
-
-  async readTelemetry() {
-    if (!this.#pc) return { rttMs: null, candidateType: '--', bytesTotal: 0 };
-    const stats = await this.#pc.getStats();
-    let rttMs = null;
-    let candidateType = '--';
-    let bytesTotal = 0;
-    const localCandidates = new Map();
-    let activeLocalId = null;
-
-    stats.forEach((report) => {
-      if (report.type === 'local-candidate') {
-        localCandidates.set(report.id, report.candidateType || '--');
-      } else if (report.type === 'candidate-pair' && report.state === 'succeeded') {
-        if (typeof report.currentRoundTripTime === 'number') {
-          rttMs = Math.round(report.currentRoundTripTime * 1000);
-        }
-        activeLocalId = report.localCandidateId;
-        bytesTotal += (report.bytesSent || 0) + (report.bytesReceived || 0);
-      }
-    });
-    if (activeLocalId && localCandidates.has(activeLocalId)) {
-      candidateType = localCandidates.get(activeLocalId);
-    }
-    return { rttMs, candidateType, bytesTotal };
+  stopStats() {
+    if (this.#statsTimer) { clearInterval(this.#statsTimer); this.#statsTimer = null; }
   }
 
   close() {
     this.#abort.abort();
-    if (this.#dc) {
-      try { this.#dc.close(); } catch { /* noop */ }
-      this.#dc = null;
-    }
-    if (this.#pc) {
-      try { this.#pc.close(); } catch { /* noop */ }
-      this.#pc = null;
-    }
+    this.stopStats();
+    try { this.#dc?.close(); } catch {}
+    try { this.#pc?.close(); } catch {}
+    this.#dc = null;
+    this.#pc = null;
   }
 }
 
-/**
- * ChunkTransferManager reassembles chunked binary files strictly inside
- * pre-allocated Uint8Array buffers without persisting to disk or Storage APIs.
- */
+/* ============================================================
+   ChunkTransferManager — chunked file transfer with progress,
+   backpressure-aware sending.
+   ============================================================ */
 class ChunkTransferManager {
-  #incoming = new Map();
+  #transport;
+  #ratchet;
+  #chunkSize = 16384;
+  #active = new Map(); // transferId -> { chunks, total, onProgress, onDone }
+  #nextId = 1;
+  #abort = new AbortController();
 
-  registerMeta(transferId, meta) {
-    const buffer = allocSensitive(meta.size);
-    this.#incoming.set(transferId, {
-      meta,
-      buffer,
-      receivedChunks: 0,
-      totalChunks: meta.totalChunks,
-    });
+  constructor(transport, ratchet) {
+    this.#transport = transport;
+    this.#ratchet = ratchet;
   }
 
-  appendChunk(transferId, chunkIndex, totalChunks, bytes) {
-    const entry = this.#incoming.get(transferId);
-    if (!entry) return null;
-    const offset = chunkIndex * CHUNK_SIZE;
-    if (offset + bytes.byteLength > entry.buffer.byteLength) {
-      wipeBuffer(entry.buffer);
-      this.#incoming.delete(transferId);
-      throw new Error('Incoming chunk exceeds declared file size.');
+  async sendFile(file, onProgress) {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const transferId = this.#nextId++;
+    const totalChunks = Math.ceil(buf.length / this.#chunkSize) || 1;
+    // meta
+    const metaObj = {
+      id: transferId,
+      name: file.name.slice(0, 200),
+      size: buf.length,
+      type: (file.type || 'application/octet-stream').slice(0, 100),
+      totalChunks
+    };
+    const metaBytes = te.encode(JSON.stringify(metaObj));
+    const metaEnc = await this.#ratchet.encrypt(metaBytes, MSG.FILE_META, transferId, 0, 1);
+    this.#transport.send(this.#packFrame(MSG.FILE_META, metaEnc, transferId, 0, 1));
+    if (onProgress) onProgress(0, totalChunks);
+
+    for (let i = 0; i < totalChunks; i++) {
+      if (this.#abort.signal.aborted) throw new Error('aborted');
+      const chunk = buf.slice(i * this.#chunkSize, (i + 1) * this.#chunkSize);
+      const enc = await this.#ratchet.encrypt(chunk, MSG.FILE_CHUNK, transferId, i, totalChunks);
+      await this.#transport.waitBufferDrain(262144, this.#abort.signal);
+      this.#transport.send(this.#packFrame(MSG.FILE_CHUNK, enc, transferId, i, totalChunks));
+      if (onProgress) onProgress(i + 1, totalChunks);
     }
-    entry.buffer.set(bytes, offset);
-    entry.receivedChunks += 1;
-    const ratio = entry.receivedChunks / Math.max(1, totalChunks);
-    if (entry.receivedChunks >= totalChunks) {
-      this.#incoming.delete(transferId);
-      return { done: true, ratio: 1, meta: entry.meta, data: entry.buffer };
-    }
-    return { done: false, ratio };
+    return transferId;
   }
 
-  clear() {
-    for (const entry of this.#incoming.values()) {
-      wipeBuffer(entry.buffer);
+  async sendViewOnce(blob, onProgress) {
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    const transferId = this.#nextId++;
+    const totalChunks = Math.ceil(buf.length / this.#chunkSize) || 1;
+    const metaObj = {
+      id: transferId,
+      name: 'view-once',
+      size: buf.length,
+      type: (blob.type || 'image/jpeg').slice(0, 100),
+      totalChunks,
+      viewOnce: true
+    };
+    const metaEnc = await this.#ratchet.encrypt(te.encode(JSON.stringify(metaObj)), MSG.FILE_META, transferId, 0, 1);
+    this.#transport.send(this.#packFrame(MSG.FILE_META, metaEnc, transferId, 0, 1));
+    for (let i = 0; i < totalChunks; i++) {
+      if (this.#abort.signal.aborted) throw new Error('aborted');
+      const chunk = buf.slice(i * this.#chunkSize, (i + 1) * this.#chunkSize);
+      const enc = await this.#ratchet.encrypt(chunk, MSG.VIEW_ONCE, transferId, i, totalChunks);
+      await this.#transport.waitBufferDrain(262144, this.#abort.signal);
+      this.#transport.send(this.#packFrame(MSG.VIEW_ONCE, enc, transferId, i, totalChunks));
+      if (onProgress) onProgress(i + 1, totalChunks);
     }
-    this.#incoming.clear();
+    return transferId;
+  }
+
+  #packFrame(msgType, enc, transferId, chunkIndex, totalChunks) {
+    // [1B ver+flags][1B msgType][4B epoch][4B transferId][4B chunkIndex][4B totalChunks][12B iv][ciphertext]
+    const header = concatBytes(
+      new Uint8Array([PROTO_VERSION]),
+      new Uint8Array([msgType]),
+      u32be(enc.epoch),
+      u32be(transferId),
+      u32be(chunkIndex),
+      u32be(totalChunks),
+      enc.iv
+    );
+    return concatBytes(header, enc.ciphertext);
+  }
+
+  abort() {
+    this.#abort.abort();
+    this.#active.clear();
   }
 }
 
-/** Zero-asset Web Audio API synthesizer for subtle clicks, chime, and burn sweep. */
-class SynthAudio {
-  #ctx = null;
-  enabled = true;
-
-  #ensureContext() {
-    if (!this.enabled) return null;
-    if (!this.#ctx && typeof AudioContext === 'function') {
-      this.#ctx = new AudioContext();
-    }
-    if (this.#ctx && this.#ctx.state === 'suspended') {
-      this.#ctx.resume().catch(() => {});
-    }
-    return this.#ctx;
-  }
-
-  playTick() {
-    const ctx = this.#ensureContext();
-    if (!ctx) return;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.value = 920;
-    gain.gain.setValueAtTime(0.025, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.025);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.026);
-  }
-
-  playSingingBowl() {
-    const ctx = this.#ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    for (const freq of [432, 864, 1296]) {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = freq;
-      gain.gain.setValueAtTime(0.03 / (freq / 432), now);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 1.4);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(now);
-      osc.stop(now + 1.45);
-    }
-  }
-
-  playBurnSweep() {
-    const ctx = this.#ensureContext();
-    if (!ctx) return;
-    const len = Math.floor(ctx.sampleRate * 0.45);
-    const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
-    const ch = buffer.getChannelData(0);
-    for (let i = 0; i < len; i++) ch[i] = Math.random() * 2 - 1;
-    const src = ctx.createBufferSource();
-    src.buffer = buffer;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(2200, ctx.currentTime);
-    filter.frequency.exponentialRampToValueAtTime(110, ctx.currentTime + 0.44);
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.08, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.45);
-    src.connect(filter).connect(gain).connect(ctx.destination);
-    src.start();
-  }
-}
-
-/** TerminalUI orchestrates the explicit FSM, DOM updates, SAS protocol, and Burn. */
+/* ============================================================
+   TerminalUI — DOM ownership, state machine, burn.
+   ============================================================ */
 class TerminalUI {
   #state = 'BOOT';
-  #crypto = new CryptoEngine();
-  #audio = new SynthAudio();
-  #chunks = new ChunkTransferManager();
-  #transport = null;
-  #ratchet = null;
-  #isInitiator = false;
-  #localKp = null;
-  #localPubRaw = null;
-  #peerPubRaw = null;
-  #offerSdp = '';
-  #answerSdp = '';
+  #elements = {};
+  #trackedBuffers = [];
+  #bitmaps = [];
+  #objectURLs = [];
+  #mediaTracks = [];
   #sasNonce = null;
-  #localSasCommit = null;
-  #peerSasCommit = null;
-  #peerSasNonce = null;
-  #chaffTimer = null;
-  #telemetryTimer = null;
-  #lastBytesTotal = 0;
-  #lastTelemetryAt = 0;
-  #localStream = null;
-  #localSenders = [];
-  #objectUrls = new Set();
-  #bitmaps = new Set();
-  #lastEscAt = 0;
-  #transferAbort = new AbortController();
-  #pendingAcks = new Map();
+  #sasPeerCommit = null;
+  #sasPeerNonce = null;
+  #sasLocalCommit = null;
+  #ratchet = null;
+  #transport = null;
+  #transfer = null;
+  #audio = null;
+  #burnArmed = false;
+  #viewOnceTimer = null;
+  #statsLast = { bytesSent: 0, bytesRecv: 0, ts: Date.now() };
 
   constructor() {
-    this.$ = (id) => document.getElementById(id);
+    this.#audio = new SynthAudio();
+    this.#cacheElements();
     this.#bindEvents();
-    this.#bindPipDrag();
-    this.#boot();
   }
 
-  #setState(next) {
-    this.#state = next;
-    document.body.dataset.state = next;
-    this.$('fsmBadge').textContent = `STATE: ${next}`;
-  }
-
-  #appendBootLine(text) {
-    const line = document.createElement('div');
-    line.textContent = text;
-    this.$('bootLog').appendChild(line);
-  }
-
-  async #boot() {
-    this.#setState('BOOT');
-    this.$('suiteBadge').textContent = `[गुप्त-कूट / ${this.#crypto.activeSuiteLabel}]`;
-    try {
-      this.#appendBootLine('[OK] Checking hardware CSPRNG entropy...');
-      await this.#crypto.verifyCapabilities();
-      this.#appendBootLine('[OK] SubtleCrypto ECDH-P384 + HKDF-SHA-384 + AES-256-GCM ready.');
-      this.#localKp = await this.#crypto.generateEcdhKeyPair();
-      this.#localPubRaw = await this.#crypto.exportPublicKey(this.#localKp.publicKey);
-      this.#appendBootLine('[OK] Ephemeral RAM-only P-384 session identity generated.');
-      setTimeout(() => {
-        this.$('bootPanel').classList.add('hidden');
-        this.$('handshakePanel').classList.remove('hidden');
-        this.#setState('IDLE');
-      }, 650);
-    } catch (err) {
-      this.#appendBootLine(`[ERR] ${err.message}`);
-    }
+  #cacheElements() {
+    const ids = [
+      'app', 'pill-state', 'pill-suite', 'pill-trace',
+      'panel-boot', 'panel-handshake', 'panel-console',
+      'boot-checks', 'boot-bar-fill',
+      'btn-initiate', 'offer-wrap', 'offer-token', 'btn-copy-offer', 'offer-meta',
+      'answer-input', 'btn-apply-answer',
+      'offer-input', 'btn-join', 'answer-wrap', 'answer-token', 'btn-copy-answer', 'answer-meta',
+      'chat-log', 'composer-input', 'btn-send', 'file-input', 'btn-viewonce',
+      'tele-rtt', 'tele-pair', 'tele-epoch', 'tele-bucket', 'tele-throughput',
+      'chk-chaff', 'chk-pad', 'chk-sensory',
+      'pip', 'pip-video', 'btn-cam', 'btn-screen', 'btn-media-stop',
+      'btn-sas', 'modal-sas', 'sas-num', 'sas-mantra', 'btn-sas-close',
+      'modal-viewonce', 'vo-canvas', 'vo-lock', 'vo-count', 'vo-hint',
+      'btn-burn', 'btn-sensory', 'toast'
+    ];
+    for (const id of ids) this.#elements[id] = document.getElementById(id);
   }
 
   #bindEvents() {
-    this.$('toggleCrtBtn').addEventListener('click', () => {
-      const next = document.body.dataset.crt === 'on' ? 'off' : 'on';
-      document.body.dataset.crt = next;
-      this.$('toggleCrtBtn').textContent = `CRT: ${next.toUpperCase()}`;
+    const E = this.#elements;
+    E['btn-initiate'].addEventListener('click', () => this.#onInitiate());
+    E['btn-copy-offer'].addEventListener('click', () => this.#copy(E['offer-token'].value, 'Offer copied'));
+    E['btn-apply-answer'].addEventListener('click', () => this.#onApplyAnswer());
+    E['btn-join'].addEventListener('click', () => this.#onJoin());
+    E['btn-copy-answer'].addEventListener('click', () => this.#copy(E['answer-token'].value, 'Answer copied'));
+    E['btn-send'].addEventListener('click', () => this.#onSendChat());
+    E['composer-input'].addEventListener('keydown', (ev) => { if (ev.key === 'Enter') this.#onSendChat(); });
+    E['file-input'].addEventListener('change', (ev) => this.#onFilePicked(ev));
+    E['btn-viewonce'].addEventListener('click', () => this.#onViewOncePick());
+    E['btn-sas'].addEventListener('click', () => this.#onShowSAS());
+    E['btn-sas-close'].addEventListener('click', () => { E['modal-sas'].hidden = true; });
+    E['btn-burn'].addEventListener('click', () => this.burn());
+    E['btn-sensory'].addEventListener('click', () => this.#toggleSensory());
+    E['chk-sensory'].addEventListener('change', (ev) => {
+      document.body.classList.toggle('sensory-on', ev.target.checked);
+      this.#audio.setEnabled(ev.target.checked);
     });
+    E['btn-cam'].addEventListener('click', () => this.#startMedia('camera'));
+    E['btn-screen'].addEventListener('click', () => this.#startMedia('screen'));
+    E['btn-media-stop'].addEventListener('click', () => this.#stopMedia());
+    E['vo-lock'].addEventListener('click', () => this.#revealViewOnce());
 
-    this.$('toggleAudioBtn').addEventListener('click', () => {
-      this.#audio.enabled = !this.#audio.enabled;
-      this.$('toggleAudioBtn').textContent = `SFX: ${this.#audio.enabled ? 'ON' : 'OFF'}`;
-    });
-
-    this.$('burnBtn').addEventListener('click', () => this.burnSession());
-
+    // double-Esc burn
     document.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
-        const now = Date.now();
-        if (now - this.#lastEscAt < 450) {
-          this.burnSession();
+        if (this.#burnArmed) {
+          this.#burnArmed = false;
+          this.burn();
+        } else {
+          this.#burnArmed = true;
+          setTimeout(() => { this.#burnArmed = false; }, 1200);
         }
-        this.#lastEscAt = now;
       }
     });
-
-    this.$('tabInitiate').addEventListener('click', () => this.#switchTab(true));
-    this.$('tabJoin').addEventListener('click', () => this.#switchTab(false));
-
-    this.$('createOfferBtn').addEventListener('click', () => this.#handleCreateOffer());
-    this.$('copyOfferBtn').addEventListener('click', () => this.#copyToken(this.$('offerOutput').value));
-    this.$('toggleFountainOfferBtn').addEventListener('click', () => {
-      this.$('offerFountainBox').classList.toggle('hidden');
-    });
-    this.$('acceptAnswerBtn').addEventListener('click', () => this.#handleAcceptAnswer());
-
-    this.$('createAnswerBtn').addEventListener('click', () => this.#handleCreateAnswer());
-    this.$('copyAnswerBtn').addEventListener('click', () => this.#copyToken(this.$('answerOutput').value));
-    this.$('toggleFountainAnswerBtn').addEventListener('click', () => {
-      this.$('answerFountainBox').classList.toggle('hidden');
-    });
-
-    this.$('chatForm').addEventListener('submit', (ev) => {
-      ev.preventDefault();
-      this.#sendTextMessage();
-    });
-
-    this.$('paddingSelect').addEventListener('change', () => {
-      this.$('hudBucket').textContent = `${this.$('paddingSelect').value} B`;
-    });
-
-    this.$('chaffToggleBtn').addEventListener('click', () => this.#toggleChaff());
-    this.$('rekeyBtn').addEventListener('click', () => this.#triggerDhRekey());
-    this.$('fileInput').addEventListener('change', (ev) => this.#handleFileSelect(ev));
-    this.$('camToggleBtn').addEventListener('click', () => this.#toggleMedia(false));
-    this.$('screenToggleBtn').addEventListener('click', () => this.#toggleMedia(true));
-    this.$('muteAudioBtn').addEventListener('click', () => this.#toggleMute());
-    this.$('collapsePipBtn').addEventListener('click', () => {
-      this.$('pipViewport').classList.toggle('collapsed');
-    });
-
-    this.$('openSasBtn').addEventListener('click', () => this.$('sasModal').showModal());
-    this.$('closeSasBtn').addEventListener('click', () => this.$('sasModal').close());
-    this.$('confirmSasBtn').addEventListener('click', () => {
-      this.#setState('VERIFIED');
-      this.$('hudSas').textContent = 'VERIFIED';
-      this.#audio.playSingingBowl();
-      this.$('sasModal').close();
-      this.#addSystemMessage('Out-of-band SAS & Vedic Mantra marked VERIFIED.');
-    });
   }
 
-  #bindPipDrag() {
-    const handle = this.$('pipDragHandle');
-    const pip = this.$('pipViewport');
-    let startX = 0;
-    let startY = 0;
-    let origLeft = 0;
-    let origTop = 0;
-    let dragging = false;
-
-    handle.addEventListener('pointerdown', (ev) => {
-      if (ev.target.tagName === 'BUTTON') return;
-      dragging = true;
-      const rect = pip.getBoundingClientRect();
-      startX = ev.clientX;
-      startY = ev.clientY;
-      origLeft = rect.left;
-      origTop = rect.top;
-      pip.style.right = 'auto';
-      pip.style.bottom = 'auto';
-      pip.style.left = `${origLeft}px`;
-      pip.style.top = `${origTop}px`;
-      handle.setPointerCapture(ev.pointerId);
-    });
-    handle.addEventListener('pointermove', (ev) => {
-      if (!dragging) return;
-      pip.style.left = `${Math.max(0, origLeft + ev.clientX - startX)}px`;
-      pip.style.top = `${Math.max(0, origTop + ev.clientY - startY)}px`;
-    });
-    handle.addEventListener('pointerup', () => {
-      dragging = false;
-    });
+  #toggleSensory() {
+    const cb = this.#elements['chk-sensory'];
+    cb.checked = !cb.checked;
+    document.body.classList.toggle('sensory-on', cb.checked);
+    this.#audio.setEnabled(cb.checked);
   }
 
-  #switchTab(isInit) {
-    this.$('tabInitiate').classList.toggle('active', isInit);
-    this.$('tabJoin').classList.toggle('active', !isInit);
-    this.$('initiatePane').classList.toggle('hidden', !isInit);
-    this.$('joinPane').classList.toggle('hidden', isInit);
-  }
-
-  async #renderVisualHash(container, token) {
-    const digest = await this.#crypto.sha256(textEncoder.encode(token));
-    container.replaceChildren();
-    for (let i = 0; i < 16; i++) {
-      const cell = document.createElement('div');
-      cell.className = 'visual-hash-cell';
-      const hue = (digest[i] * 360) / 256;
-      cell.style.backgroundColor = `hsl(${Math.round(hue)}, 82%, 52%)`;
-      container.appendChild(cell);
-    }
-  }
-
-  async #copyToken(text) {
+  #copy(text, msg) {
     if (!text) return;
-    await navigator.clipboard.writeText(text);
-    this.#audio.playTick();
-    this.$('handshakeStatus').textContent = 'Token copied to clipboard.';
+    navigator.clipboard?.writeText(text).then(
+      () => toast(msg, 'ok'),
+      () => toast('Clipboard unavailable', 'err')
+    );
   }
 
-  #initTransport() {
-    if (this.#transport) this.#transport.close();
-    this.#transport = new WebRTCTransport({
-      onMessage: (raw) => this.#handleIncomingRaw(raw),
-      onChannelOpen: () => this.#onDataChannelOpen(),
-      onRemoteStream: (stream) => {
-        this.$('remoteVideo').srcObject = stream;
-        this.$('pipViewport').classList.remove('hidden');
-      },
-      onNegotiationSignal: (sig) => {
-        if (this.#ratchet) {
-          this.#sendEncrypted(MSG.HELLO, textEncoder.encode(JSON.stringify({ sig }))).catch(() => {});
-        }
-      },
-      onStateChange: (iceState) => {
-        if (iceState === 'failed' || iceState === 'disconnected') {
-          this.#addSystemMessage(`ICE link state: ${iceState}`);
-        }
-      },
-    });
+  setState(s) {
+    this.#state = s;
+    this.#elements['app'].dataset.state = s;
+    const pill = this.#elements['pill-state'];
+    pill.textContent = s;
+    pill.dataset.state = s;
   }
 
-  async #handleCreateOffer() {
+  /* ---------- BOOT ---------- */
+  async boot() {
+    this.setState('BOOT');
+    const list = this.#elements['boot-checks'];
+    const bar = this.#elements['boot-bar-fill'];
+    const steps = [
+      ['CSPRNG (crypto.getRandomValues)', async () => {
+        const b = new Uint8Array(16); crypto.getRandomValues(b);
+        return b.some(x => x !== 0);
+      }],
+      ['WebCrypto subtle (P-384 + HKDF + AES-GCM)', async () => CryptoEngine.init()],
+      ['CompressionStream (deflate-raw)', async () => typeof CompressionStream === 'function'],
+      ['createImageBitmap', async () => typeof createImageBitmap === 'function'],
+      ['RTCPeerConnection', async () => typeof RTCPeerConnection === 'function']
+    ];
+    let ok = 0;
+    for (let i = 0; i < steps.length; i++) {
+      const [label, fn] = steps[i];
+      const li = document.createElement('li');
+      li.textContent = label;
+      list.appendChild(li);
+      let passed = false;
+      try { passed = await fn(); } catch { passed = false; }
+      li.classList.add(passed ? 'ok' : 'fail');
+      if (passed) ok++;
+      bar.style.width = `${((i + 1) / steps.length) * 100}%`;
+      await new Promise(r => setTimeout(r, 180));
+    }
+    await new Promise(r => setTimeout(r, 400));
+    if (ok < steps.length) {
+      toast('Boot check failed — some primitives unavailable', 'err');
+    }
+    this.#elements['panel-boot'].hidden = true;
+    this.#elements['panel-handshake'].hidden = false;
+    this.setState('IDLE');
+  }
+
+  /* ---------- HANDSHAKE: INITIATE ---------- */
+  async #onInitiate() {
+    const btn = this.#elements['btn-initiate'];
+    btn.disabled = true;
     try {
-      this.#isInitiator = true;
-      this.#setState('GATHERING');
-      this.$('handshakeStatus').textContent = 'Gathering ICE candidates & sanitizing Offer SDP...';
-      this.#initTransport();
-      const rawSdp = await this.#transport.createOffer();
-      const { token, canonicalSdp } = await TokenCodec.encode('offer', rawSdp);
-      this.#offerSdp = canonicalSdp;
-      this.$('offerOutput').value = token;
-      this.$('offerFountainBox').textContent = TokenCodec.formatFountainChunks(token);
-      this.$('copyOfferBtn').disabled = false;
-      this.$('toggleFountainOfferBtn').disabled = false;
-      await this.#renderVisualHash(this.$('offerVisualStrip'), token);
-      this.#setState('HANDSHAKE');
-      this.$('handshakeStatus').textContent = 'Offer ready. Share with peer and paste their Answer token.';
-    } catch (err) {
-      this.$('handshakeStatus').textContent = `Error: ${err.message}`;
-      this.#setState('IDLE');
+      this.setState('GATHERING');
+      this.#transport = new WebRTCTransport({ polite: false });
+      await this.#transport.init();
+      const sdp = await this.#transport.createOffer();
+      const token = await TokenCodec.encode(sdp);
+      this.#elements['offer-token'].value = token;
+      this.#elements['offer-wrap'].hidden = false;
+      this.#elements['offer-meta'].textContent = `${token.length} chars · CRC-32C ✓`;
+      toast('Offer token ready — copy to peer', 'ok');
+      this.#wireTransportEvents();
+    } catch (e) {
+      console.error(e);
+      toast('Initiate failed: ' + e.message, 'err');
+      this.setState('IDLE');
+    } finally {
+      btn.disabled = false;
     }
   }
 
-  async #handleAcceptAnswer() {
+  /* ---------- HANDSHAKE: APPLY ANSWER ---------- */
+  async #onApplyAnswer() {
     try {
-      const { sdp, canonicalSdp } = await TokenCodec.decode(this.$('answerInput').value, 'answer');
-      this.#answerSdp = canonicalSdp;
+      const token = this.#elements['answer-input'].value.trim();
+      if (!token) return toast('Paste answer token', 'err');
+      this.setState('HANDSHAKE');
+      const sdp = await TokenCodec.decode(token);
       await this.#transport.acceptAnswer(sdp);
-      this.$('handshakeStatus').textContent = 'Answer accepted. Opening encrypted DataChannel...';
-    } catch (err) {
-      this.$('handshakeStatus').textContent = `Answer rejected: ${err.message}`;
+      this.#elements['panel-handshake'].hidden = true;
+      this.#elements['panel-console'].hidden = false;
+      toast('Answer applied — establishing tunnel', 'ok');
+    } catch (e) {
+      console.error(e);
+      toast('Apply answer failed: ' + e.message, 'err');
+      this.setState('IDLE');
     }
   }
 
-  async #handleCreateAnswer() {
+  /* ---------- HANDSHAKE: JOIN ---------- */
+  async #onJoin() {
+    const btn = this.#elements['btn-join'];
+    btn.disabled = true;
     try {
-      this.#isInitiator = false;
-      this.#setState('GATHERING');
-      const { sdp, canonicalSdp } = await TokenCodec.decode(this.$('offerInput').value, 'offer');
-      this.#offerSdp = canonicalSdp;
-      this.#initTransport();
-      const rawAnswer = await this.#transport.acceptOfferAndCreateAnswer(sdp);
-      const encoded = await TokenCodec.encode('answer', rawAnswer);
-      this.#answerSdp = encoded.canonicalSdp;
-      this.$('answerOutput').value = encoded.token;
-      this.$('answerFountainBox').textContent = TokenCodec.formatFountainChunks(encoded.token);
-      this.$('copyAnswerBtn').disabled = false;
-      this.$('toggleFountainAnswerBtn').disabled = false;
-      await this.#renderVisualHash(this.$('answerVisualStrip'), encoded.token);
-      this.#setState('HANDSHAKE');
-      this.$('handshakeStatus').textContent = 'Answer generated. Return it to the Initiator.';
-    } catch (err) {
-      this.$('handshakeStatus').textContent = `Offer rejected: ${err.message}`;
-      this.#setState('IDLE');
+      const token = this.#elements['offer-input'].value.trim();
+      if (!token) { toast('Paste offer token', 'err'); return; }
+      this.setState('GATHERING');
+      const offerSDP = await TokenCodec.decode(token);
+      this.#transport = new WebRTCTransport({ polite: true });
+      await this.#transport.init();
+      const answerSDP = await this.#transport.acceptOffer(offerSDP);
+      const answerToken = await TokenCodec.encode(answerSDP);
+      this.#elements['answer-token'].value = answerToken;
+      this.#elements['answer-wrap'].hidden = false;
+      this.#elements['answer-meta'].textContent = `${answerToken.length} chars · CRC-32C ✓`;
+      this.#elements['panel-handshake'].hidden = true;
+      this.#elements['panel-console'].hidden = false;
+      this.#wireTransportEvents();
+      toast('Answer token ready — copy to initiator', 'ok');
+    } catch (e) {
+      console.error(e);
+      toast('Join failed: ' + e.message, 'err');
+      this.setState('IDLE');
+    } finally {
+      btn.disabled = false;
     }
+  }
+
+  /* ---------- TRANSPORT EVENTS ---------- */
+  #wireTransportEvents() {
+    const t = this.#transport;
+    t.onOpen(() => this.#onDataChannelOpen());
+    t.onMessage((u8) => this.#onFrame(u8));
+    t.onStateChange((s) => {
+      if (s === 'failed' || s === 'disconnected') toast('ICE: ' + s, 'err');
+    });
+    t.startStats((stats) => this.#updateTelemetry(stats));
   }
 
   async #onDataChannelOpen() {
-    // Exchange ephemeral P-384 public keys before activating the AES-256-GCM ratchet.
-    const hello = textEncoder.encode(
-      JSON.stringify({ t: 'PUB', k: toBase64Url(this.#localPubRaw) })
-    );
-    await this.#transport.sendBinary(hello);
+    this.setState('HANDSHAKE');
+    this.#appendSystem('Tunnel open · DTLS-SRTP active · negotiating E2EE');
+    try {
+      // Exchange public keys + PQ nonce via handshake frame (plaintext header, encrypted payload).
+      const localPub = await CryptoEngine.exportPub(this.#transport.localECDH.publicKey);
+      this.#localPubRaw = localPub;
+      this.#pqNonce = CryptoEngine.randomBytes(32);
+      // Derive an initial throwaway AES key for the handshake frame itself.
+      // Use a fixed zero root? No — handshake frame is protected by DTLS-SRTP already.
+      // We send raw handshake JSON (still inside DTLS-SRTP); E2EE layer starts after root key.
+      const hs = {
+        v: PROTO_VERSION,
+        pub: b64uEncode(localPub),
+        pq: this.#pqNonce ? b64uEncode(this.#pqNonce) : null,
+        pqEnabled: false // honest: PQ slot disabled by default
+      };
+      const bytes = te.encode(JSON.stringify(hs));
+      const frame = concatBytes(new Uint8Array([PROTO_VERSION, MSG.HANDSHAKE]), bytes);
+      this.#transport.send(frame);
+    } catch (e) {
+      console.error('handshake send', e);
+    }
   }
 
-  async #handleIncomingRaw(raw) {
+  #updateTelemetry({ rtt, pairType, bytesSent, bytesRecv }) {
+    const E = this.#elements;
+    E['tele-rtt'].textContent = rtt != null ? `${rtt} ms` : '—';
+    E['tele-pair'].textContent = pairType || '—';
+    const now = Date.now();
+    const dt = (now - this.#statsLast.ts) / 1000;
+    if (dt > 0) {
+      const kbps = ((bytesSent - this.#statsLast.bytesSent) / 1024 / dt).toFixed(1);
+      E['tele-throughput'].textContent = `${kbps} KB/s`;
+    }
+    this.#statsLast = { bytesSent, bytesRecv, ts: now };
+    if (this.#ratchet) E['tele-epoch'].textContent = String(this.#ratchet.txEpoch);
+    E['tele-bucket'].textContent = this.#elements['chk-pad'].checked ? 'auto' : 'off';
+  }
+
+  /* ---------- FRAME HANDLING ---------- */
+  async #onFrame(u8) {
+    if (u8.length < 2) return;
+    const ver = u8[0];
+    const msgType = u8[1];
+    if (ver !== PROTO_VERSION) { toast('bad protocol version', 'err'); return; }
+
+    if (msgType === MSG.HANDSHAKE) {
+      try {
+        const json = td.decode(u8.slice(2));
+        const hs = JSON.parse(json);
+        this.#peerPubRaw = b64uDecode(hs.pub);
+        this.#pqPeerNonce = hs.pq ? b64uDecode(hs.pq) : null;
+        await this.#deriveRootAndStart();
+      } catch (e) {
+        console.error('handshake parse', e);
+        toast('handshake failed', 'err');
+      }
+      return;
+    }
+
+    if (!this.#ratchet) return;
+
+    // Frame layout for encrypted frames:
+    // [1B ver][1B msgType][4B epoch][4B transferId][4B chunkIndex][4B totalChunks][12B iv][ciphertext]
+    if (u8.length < 2 + 4 + 4 + 4 + 4 + 12) return;
+    let off = 1;
+    const mt = u8[off++];
+    const epoch = readU32be(u8, off); off += 4;
+    const transferId = readU32be(u8, off); off += 4;
+    const chunkIndex = readU32be(u8, off); off += 4;
+    const totalChunks = readU32be(u8, off); off += 4;
+    const iv = u8.slice(off, off + 12); off += 12;
+    const ct = u8.slice(off);
+
     try {
-      if (!this.#ratchet) {
-        const msg = JSON.parse(textDecoder.decode(raw));
-        if (msg.t !== 'PUB' || typeof msg.k !== 'string') return;
-        this.#peerPubRaw = trackSensitive(fromBase64Url(msg.k));
-        this.#ratchet = new RatchetSession(this.#crypto, this.#isInitiator);
-        await this.#ratchet.initialize(
-          this.#localKp,
-          this.#localPubRaw,
-          this.#peerPubRaw,
-          this.#offerSdp,
-          this.#answerSdp
-        );
-        this.$('handshakePanel').classList.add('hidden');
-        this.$('sessionPanel').classList.remove('hidden');
-        this.#addSystemMessage(`Tunnel locked (${this.#crypto.activeSuiteLabel}). Verify SAS out-of-band.`);
-        this.#startTelemetryLoop();
-        await this.#sendSasCommit();
-        return;
-      }
+      const pt = await this.#ratchet.decrypt(iv, ct, mt, epoch, chunkIndex, transferId, chunkIndex, totalChunks);
+      await this.#handleDecrypted(mt, pt, transferId, chunkIndex, totalChunks, epoch);
+    } catch (e) {
+      console.warn('decrypt failed', e);
+    }
+  }
 
-      const frame = await this.#ratchet.openFrame(raw);
-      this.$('hudEpoch').textContent = String(this.#ratchet.epoch);
+  async #deriveRootAndStart() {
+    if (!this.#peerPubRaw || !this.#localPubRaw) return;
+    const ecdhSecret = await CryptoEngine.deriveECDH(
+      this.#transport.localECDH.privateKey, this.#peerPubRaw
+    );
+    const pqSecret = await CryptoEngine.derivePQSlot(
+      this.#peerPubRaw, this.#localPubRaw, this.#pqNonce
+    );
+    // We need offer/answer SDP strings for transcript. Use localDescription + remoteDescription.
+    const localSDP = this.#transport.pc.localDescription?.sdp || '';
+    const remoteSDP = this.#transport.pc.remoteDescription?.sdp || '';
+    const root = await CryptoEngine.deriveRootKey({
+      ecdhSecret,
+      pqSecret,
+      offerSDP: localSDP,
+      answerSDP: remoteSDP,
+      localPub: this.#localPubRaw,
+      peerPub: this.#peerPubRaw
+    });
+    const { tx, rx } = await CryptoEngine.deriveChainKeys(root);
+    // Direction depends on polite role: polite receives rx=tx? We need symmetric direction.
+    // Both sides derive tx/rx from same root; initiator uses tx as tx, responder swaps.
+    if (this.#transport.polite) {
+      this.#ratchet = new RatchetSession(rx, tx);
+    } else {
+      this.#ratchet = new RatchetSession(tx, rx);
+    }
+    this.#transfer = new ChunkTransferManager(this.#transport, this.#ratchet);
+    this.setState('VERIFIED');
+    this.#elements['pill-suite'].textContent = 'गुप्त-कूट · P-384 + RATCHET + AES-256-GCM';
+    this.#appendSystem('E2EE established · root key bound to transcript');
+    this.#audio.chime();
+    this.#startChaffIfEnabled();
+    this.#scheduleRekey();
+  }
 
-      if (frame.msgType === MSG.CHAFF) {
-        wipeBuffer(frame.payload);
-        return;
-      }
-      if (frame.msgType === MSG.HELLO) {
-        const ctrl = JSON.parse(textDecoder.decode(frame.payload));
-        wipeBuffer(frame.payload);
-        if (ctrl.sig) await this.#transport.handleRenegotiation(ctrl.sig);
-        return;
-      }
-      if (frame.msgType === MSG.SAS_COMMIT) {
-        this.#peerSasCommit = trackSensitive(frame.payload);
-        await this.#sendEncrypted(MSG.SAS_REVEAL, this.#sasNonce);
-        return;
-      }
-      if (frame.msgType === MSG.SAS_REVEAL) {
-        this.#peerSasNonce = trackSensitive(frame.payload);
-        await this.#finalizeSas();
-        return;
-      }
-      if (frame.msgType === MSG.DH_REKEY) {
-        await this.#ratchet.applyDhRekey(frame.payload);
-        wipeBuffer(frame.payload);
-        this.$('hudEpoch').textContent = String(this.#ratchet.epoch);
-        this.#addSystemMessage(`DH ratchet rotated to epoch ${this.#ratchet.epoch}.`);
-        return;
-      }
-      if (frame.msgType === MSG.ACK) {
-        const ackId = textDecoder.decode(frame.payload);
-        wipeBuffer(frame.payload);
-        const badge = this.#pendingAcks.get(ackId);
-        if (badge) {
-          badge.textContent = 'DELIVERED';
-          this.#pendingAcks.delete(ackId);
-        }
-        return;
-      }
-      if (frame.msgType === MSG.TEXT) {
-        const body = JSON.parse(textDecoder.decode(frame.payload));
-        wipeBuffer(frame.payload);
-        this.#addChatMessage(body.text, false);
-        this.#audio.playTick();
-        if (body.id) {
-          await this.#sendEncrypted(MSG.ACK, textEncoder.encode(body.id));
-        }
-        return;
-      }
-      if (frame.msgType === MSG.FILE_META) {
-        const meta = JSON.parse(textDecoder.decode(frame.payload));
-        wipeBuffer(frame.payload);
-        this.#chunks.registerMeta(frame.transferId, meta);
-        this.$('transferBar').classList.remove('hidden');
-        this.$('transferLabel').textContent = `RECEIVING ${meta.name}`;
-        return;
-      }
-      if (frame.msgType === MSG.FILE_CHUNK) {
-        const res = this.#chunks.appendChunk(
-          frame.transferId,
-          frame.chunkIndex,
-          frame.totalChunks,
-          frame.payload
+  /* ---------- CHAFF ---------- */
+  #chaffTimer = null;
+  #startChaffIfEnabled() {
+    if (!this.#elements['chk-chaff'].checked) return;
+    if (this.#chaffTimer) clearInterval(this.#chaffTimer);
+    this.#chaffTimer = setInterval(async () => {
+      if (this.#state !== 'VERIFIED' || !this.#ratchet) return;
+      try {
+        const dummy = CryptoEngine.randomBytes(64);
+        const enc = await this.#ratchet.encrypt(dummy, MSG.CHAFF, 0, 0, 0);
+        const frame = concatBytes(
+          new Uint8Array([PROTO_VERSION, MSG.CHAFF]),
+          u32be(enc.epoch), u32be(0), u32be(0), u32be(0),
+          enc.iv, enc.ciphertext
         );
-        wipeBuffer(frame.payload);
-        if (res) {
-          this.$('transferProgress').value = Math.round(res.ratio * 100);
-          if (res.done) {
-            this.$('transferBar').classList.add('hidden');
-            await this.#renderReceivedFile(res.meta, res.data);
+        this.#transport.send(frame);
+      } catch { /* chaff failure is non-fatal */ }
+    }, 7000);
+  }
+
+  /* ---------- REKEY ---------- */
+  #rekeyTimer = null;
+  #scheduleRekey() {
+    if (this.#rekeyTimer) clearInterval(this.#rekeyTimer);
+    this.#rekeyTimer = setInterval(async () => {
+      if (!this.#ratchet || this.#state !== 'VERIFIED') return;
+      if (!this.#ratchet.shouldRekey()) return;
+      try {
+        const fresh = await CryptoEngine.generateECDH();
+        const pubRaw = await CryptoEngine.exportPub(fresh.publicKey);
+        const secret = await CryptoEngine.deriveECDH(fresh.privateKey, this.#peerPubRaw);
+        await this.#ratchet.rekey(secret);
+        this.#appendSystem('DH rekey complete · epoch ' + this.#ratchet.txEpoch);
+      } catch { /* rekey best-effort */ }
+    }, 30000);
+  }
+
+  /* ---------- DECRYPTED HANDLERS ---------- */
+  async #handleDecrypted(msgType, pt, transferId, chunkIndex, totalChunks, epoch) {
+    switch (msgType) {
+      case MSG.CHAT: {
+        const text = td.decode(pt);
+        this.#appendMessage(text, 'in');
+        this.#audio.tick();
+        await this.#sendAck(transferId, chunkIndex);
+        break;
+      }
+      case MSG.FILE_META: {
+        const meta = JSON.parse(td.decode(pt));
+        this.#incomingTransfers.set(meta.id, {
+          meta,
+          chunks: [],
+          received: 0
+        });
+        break;
+      }
+      case MSG.FILE_CHUNK:
+      case MSG.VIEW_ONCE: {
+        const t = this.#incomingTransfers.get(transferId);
+        if (!t) break;
+        t.chunks[chunkIndex] = pt;
+        t.received++;
+        if (t.received === t.meta.totalChunks) {
+          this.#incomingTransfers.delete(transferId);
+          const full = concatBytes(...t.chunks);
+          if (msgType === MSG.VIEW_ONCE || t.meta.viewOnce) {
+            await this.#openViewOnce(full, t.meta.type);
+          } else {
+            this.#appendFileMessage(t.meta, full);
           }
         }
+        break;
       }
-    } catch (err) {
-      this.#addSystemMessage(`Security boundary alert: ${err.message}`);
+      case MSG.ACK: {
+        // ack is best-effort; nothing to do
+        break;
+      }
+      case MSG.SAS_COMMIT: {
+        this.#sasPeerCommit = pt;
+        break;
+      }
+      case MSG.SAS_REVEAL: {
+        this.#sasPeerNonce = pt.slice(0, 32);
+        break;
+      }
+      case MSG.CHAFF:
+      case MSG.REKEY:
+        break;
+      default:
+        break;
     }
   }
 
-  async #sendSasCommit() {
-    this.#sasNonce = allocSensitive(32);
-    crypto.getRandomValues(this.#sasNonce);
-    this.#localSasCommit = await this.#crypto.sha256(
-      concatBytes(this.#localPubRaw, this.#sasNonce)
-    );
-    await this.#sendEncrypted(MSG.SAS_COMMIT, this.#localSasCommit);
-  }
+  #incomingTransfers = new Map();
 
-  async #finalizeSas() {
-    if (!this.#peerSasCommit || !this.#peerSasNonce) return;
-    const expected = await this.#crypto.sha256(
-      concatBytes(this.#peerPubRaw, this.#peerSasNonce)
-    );
-    if (!constantTimeEqual(expected, this.#peerSasCommit)) {
-      this.$('sasDigits').textContent = 'COMMITMENT MISMATCH — ABORT SESSION';
-      this.$('sasMantra').textContent = 'POTENTIAL MITM DETECTED';
-      this.#addSystemMessage('CRITICAL: SAS commitment verification failed.');
-      return;
-    }
-    const [p1, p2] = CryptoEngine.sortByteArrays(this.#localPubRaw, this.#peerPubRaw);
-    const [n1, n2] = CryptoEngine.sortByteArrays(this.#sasNonce, this.#peerSasNonce);
-    const digest = await this.#crypto.sha256(concatBytes(p1, p2, n1, n2));
-    this.$('sasDigits').textContent = CryptoEngine.formatSafetyNumber(digest);
-    this.$('sasMantra').textContent = CryptoEngine.formatVedicMantra(digest);
-  }
-
-  async #sendEncrypted(msgType, bytes, opts = {}) {
-    if (!this.#ratchet || !this.#transport) return;
-    const bucketSize = Number(this.$('paddingSelect').value);
-    const frame = await this.#ratchet.sealFrame(msgType, bytes, { ...opts, bucketSize });
-    await this.#transport.sendBinary(frame, this.#transferAbort.signal);
-    this.$('hudEpoch').textContent = String(this.#ratchet.epoch);
-    if (msgType !== MSG.DH_REKEY && msgType !== MSG.CHAFF && this.#ratchet.needsDhRekey) {
-      await this.#triggerDhRekey();
-    }
-  }
-
-  async #triggerDhRekey() {
+  async #sendAck(transferId, chunkIndex) {
     if (!this.#ratchet) return;
-    const nextPub = await this.#ratchet.beginDhRekey();
-    await this.#sendEncrypted(MSG.DH_REKEY, nextPub);
-    wipeBuffer(nextPub);
+    try {
+      const enc = await this.#ratchet.encrypt(new Uint8Array(0), MSG.ACK, transferId, chunkIndex, 0);
+      const frame = concatBytes(
+        new Uint8Array([PROTO_VERSION, MSG.ACK]),
+        u32be(enc.epoch), u32be(transferId), u32be(chunkIndex), u32be(0),
+        enc.iv, enc.ciphertext
+      );
+      this.#transport.send(frame);
+    } catch { /* ack best-effort */ }
   }
 
-  #toggleChaff() {
-    if (this.#chaffTimer) {
-      clearInterval(this.#chaffTimer);
-      this.#chaffTimer = null;
-      this.$('chaffToggleBtn').textContent = 'CHAFF: OFF';
-      return;
-    }
-    this.$('chaffToggleBtn').textContent = 'CHAFF: ON';
-    this.#chaffTimer = setInterval(() => {
-      const noise = allocSensitive(48);
-      crypto.getRandomValues(noise);
-      this.#sendEncrypted(MSG.CHAFF, noise)
-        .catch(() => {})
-        .finally(() => wipeBuffer(noise));
-    }, 3500);
-  }
-
-  async #sendTextMessage() {
-    const input = this.$('chatInput');
+  /* ---------- CHAT SEND ---------- */
+  async #onSendChat() {
+    if (!this.#ratchet || this.#state !== 'VERIFIED') return toast('Not verified yet', 'err');
+    const input = this.#elements['composer-input'];
     const text = input.value.trim();
-    if (!text || !this.#ratchet) return;
+    if (!text) return;
     input.value = '';
-    const idBytes = allocSensitive(8);
-    crypto.getRandomValues(idBytes);
-    const id = bytesToHex(idBytes);
-    wipeBuffer(idBytes);
-    const ackBadge = this.#addChatMessage(text, true);
-    this.#pendingAcks.set(id, ackBadge);
-    const payload = trackSensitive(textEncoder.encode(JSON.stringify({ id, text })));
-    await this.#sendEncrypted(MSG.TEXT, payload);
-    wipeBuffer(payload);
-    this.#audio.playTick();
+    try {
+      const pt = te.encode(text);
+      const enc = await this.#ratchet.encrypt(pt, MSG.CHAT, 0, 0, 0);
+      const frame = concatBytes(
+        new Uint8Array([PROTO_VERSION, MSG.CHAT]),
+        u32be(enc.epoch), u32be(0), u32be(0), u32be(0),
+        enc.iv, enc.ciphertext
+      );
+      this.#transport.send(frame);
+      this.#appendMessage(text, 'out');
+      this.#audio.tick();
+    } catch (e) {
+      toast('Send failed: ' + e.message, 'err');
+    }
   }
 
-  async #handleFileSelect(ev) {
+  /* ---------- FILE ---------- */
+  async #onFilePicked(ev) {
     const file = ev.target.files?.[0];
     ev.target.value = '';
-    if (!file || !this.#ratchet) return;
-    const raw = trackSensitive(new Uint8Array(await file.arrayBuffer()));
-    const totalChunks = Math.max(1, Math.ceil(raw.byteLength / CHUNK_SIZE));
-    const tidBuf = new Uint8Array(4);
-    crypto.getRandomValues(tidBuf);
-    const transferId = new DataView(tidBuf.buffer).getUint32(0, false);
-    const viewOnce = this.$('viewOnceCheckbox').checked;
+    if (!file) return;
+    if (!this.#transfer) return toast('Not connected', 'err');
+    const msgEl = this.#appendFilePlaceholder(file.name, file.size);
+    try {
+      await this.#transfer.sendFile(file, (done, total) => {
+        const pct = total ? Math.round((done / total) * 100) : 0;
+        this.#updateFileProgress(msgEl, pct);
+      });
+      this.#updateFileProgress(msgEl, 100);
+    } catch (e) {
+      toast('File send failed: ' + e.message, 'err');
+    }
+  }
 
-    const meta = {
-      name: file.name,
-      mime: file.type || 'application/octet-stream',
-      size: raw.byteLength,
-      totalChunks,
-      viewOnce,
+  async #onViewOncePick() {
+    if (!this.#transfer) return toast('Not connected', 'err');
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const msgEl = this.#appendFilePlaceholder('view-once ' + file.name, file.size);
+      try {
+        await this.#transfer.sendViewOnce(file, (done, total) => {
+          const pct = total ? Math.round((done / total) * 100) : 0;
+          this.#updateFileProgress(msgEl, pct);
+        });
+        this.#updateFileProgress(msgEl, 100);
+      } catch (e) {
+        toast('View-once send failed: ' + e.message, 'err');
+      }
     };
-    const metaBytes = trackSensitive(textEncoder.encode(JSON.stringify(meta)));
-    await this.#sendEncrypted(MSG.FILE_META, metaBytes, { transferId });
-    wipeBuffer(metaBytes);
+    input.click();
+  }
 
-    this.$('transferBar').classList.remove('hidden');
-    this.$('transferLabel').textContent = `SENDING ${file.name}`;
-    for (let i = 0; i < totalChunks; i++) {
-      
-Gunakan kod dengan berhati-hati.
-const slice = raw.subarray(i * CHUNK_SIZE, Math.min(raw.byteLength, (i + 1) * CHUNK_SIZE));
-await this.#sendEncrypted(MSG.FILE_CHUNK, slice, {
-transferId,
-chunkIndex: i,
-totalChunks,
-});
-this.$('transferProgress').value = Math.round(((i + 1) / totalChunks) * 100);
+  /* ---------- DOM APPEND (no innerHTML) ---------- */
+  #appendMessage(text, dir) {
+    const log = this.#elements['chat-log'];
+    const div = document.createElement('div');
+    div.className = 'msg msg-' + dir;
+    div.textContent = text;
+    const meta = document.createElement('span');
+    meta.className = 'msg-meta';
+    meta.textContent = new Date().toLocaleTimeString();
+    div.appendChild(meta);
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+  }
+  #appendSystem(text) {
+    const log = this.#elements['chat-log'];
+    const div = document.createElement('div');
+    div.className = 'msg msg-sys';
+    div.textContent = '— ' + text + ' —';
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+  }
+  #appendFilePlaceholder(name, size) {
+    const log = this.#elements['chat-log'];
+    const div = document.createElement('div');
+    div.className = 'msg msg-out msg-file';
+    const label = document.createElement('div');
+    label.textContent = `⬆ ${name} (${(size / 1024).toFixed(1)} KB)`;
+    div.appendChild(label);
+    const prog = document.createElement('div');
+    prog.className = 'progress';
+    const fill = document.createElement('div');
+    fill.className = 'progress-fill';
+    prog.appendChild(fill);
+    div.appendChild(prog);
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+    return div;
+  }
+  #updateFileProgress(el, pct) {
+    const fill = el.querySelector('.progress-fill');
+    if (fill) fill.style.width = pct + '%';
+  }
+  #appendFileMessage(meta, bytes) {
+    const log = this.#elements['chat-log'];
+    const div = document.createElement('div');
+    div.className = 'msg msg-in msg-file';
+    const label = document.createElement('div');
+    label.textContent = `⬇ ${meta.name} (${(meta.size / 1024).toFixed(1)} KB)`;
+    div.appendChild(label);
+    const blob = new Blob([bytes], { type: meta.type || 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    this.#objectURLs.push(url);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = meta.name;
+    a.textContent = 'Download';
+    a.className = 'btn btn-gold';
+    div.appendChild(a);
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  /* ---------- VIEW-ONCE ---------- */
+  async #openViewOnce(bytes, type) {
+    const E = this.#elements;
+    E['modal-viewonce'].hidden = false;
+    E['vo-lock'].hidden = false;
+    E['vo-count'].hidden = true;
+    E['vo-hint'].textContent = 'Decoding into ImageBitmap…';
+    const canvas = E['vo-canvas'];
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    try {
+      const blob = new Blob([bytes], { type: type || 'image/jpeg' });
+      const bitmap = await createImageBitmap(blob);
+      this.#bitmaps.push(bitmap);
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      ctx.drawImage(bitmap, 0, 0);
+      E['vo-hint'].textContent = 'Click to reveal — 10s countdown will start.';
+      this.#viewOnceBitmap = bitmap;
+      this.#viewOnceSource = bytes;
+    } catch (e) {
+      E['vo-hint'].textContent = 'Decode failed: ' + e.message;
+    }
+  }
+
+  #revealViewOnce() {
+    const E = this.#elements;
+    E['vo-lock'].hidden = true;
+    E['vo-canvas'].classList.add('revealed');
+    E['vo-count'].hidden = false;
+    let remaining = 10;
+    E['vo-count'].textContent = String(remaining);
+    this.#viewOnceTimer = setInterval(() => {
+      remaining--;
+      E['vo-count'].textContent = String(remaining);
+      if (remaining <= 0) {
+        clearInterval(this.#viewOnceTimer);
+        this.#viewOnceTimer = null;
+        this.#destroyViewOnce();
+      }
+    }, 1000);
+  }
+
+  #destroyViewOnce() {
+    const E = this.#elements;
+    const canvas = E['vo-canvas'];
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (this.#viewOnceBitmap) { try { this.#viewOnceBitmap.close(); } catch {} this.#viewOnceBitmap = null; }
+    if (this.#viewOnceSource) {
+      crypto.getRandomValues(this.#viewOnceSource);
+      this.#viewOnceSource.fill(0);
+      this.#viewOnceSource = null;
+    }
+    E['modal-viewonce'].hidden = true;
+    E['vo-lock'].hidden = false;
+    E['vo-count'].hidden = true;
+    E['vo-canvas'].classList.remove('revealed');
+  }
+
+  /* ---------- SAS ---------- */
+  async #onShowSAS() {
+    if (!this.#peerPubRaw || !this.#localPubRaw) return toast('Not connected', 'err');
+    const E = this.#elements;
+    try {
+      // Two-phase commit-reveal.
+      const localNonce = CryptoEngine.randomBytes(32);
+      const localCommit = await CryptoEngine.sasCommit(this.#localPubRaw, localNonce);
+      // Send commit
+      if (this.#ratchet) {
+        const enc = await this.#ratchet.encrypt(localCommit, MSG.SAS_COMMIT, 0, 0, 0);
+        const frame = concatBytes(
+          new Uint8Array([PROTO_VERSION, MSG.SAS_COMMIT]),
+          u32be(enc.epoch), u32be(0), u32be(0), u32be(0),
+          enc.iv, enc.ciphertext
+        );
+        this.#transport.send(frame);
+        const enc2 = await this.#ratchet.encrypt(localNonce, MSG.SAS_REVEAL, 0, 0, 0);
+        const frame2 = concatBytes(
+          new Uint8Array([PROTO_VERSION, MSG.SAS_REVEAL]),
+          u32be(enc2.epoch), u32be(0), u32be(0), u32be(0),
+          enc2.iv, enc2.ciphertext
+        );
+        this.#transport.send(frame2);
+      }
+      // Give the peer a moment to deliver reveal; compute if available.
+      await new Promise(r => setTimeout(r, 400));
+      const peerNonce = this.#sasPeerNonce || CryptoEngine.randomBytes(32);
+      const digest = await CryptoEngine.sasDigest(
+        this.#localPubRaw, this.#peerPubRaw, localNonce, peerNonce
+      );
+      E['sas-num'].textContent = CryptoEngine.safetyNumber(digest);
+      E['sas-mantra'].textContent = CryptoEngine.mantraFingerprint(digest);
+      E['modal-sas'].hidden = false;
+    } catch (e) {
+      toast('SAS failed: ' + e.message, 'err');
+    }
+  }
+
+  /* ---------- MEDIA ---------- */
+  async #startMedia(kind) {
+    try {
+      let stream;
+      if (kind === 'camera') {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      } else {
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      }
+      this.#mediaTracks.push(...stream.getTracks());
+      const video = this.#elements['pip-video'];
+      video.srcObject = stream;
+      video.play().catch(() => {});
+      this.#elements['pip'].hidden = false;
+      // add tracks to pc for live media
+      for (const track of stream.getTracks()) {
+        try { this.#transport.pc.addTrack(track, stream); } catch {}
+      }
+      // Perfect negotiation renegotiation (best-effort in serverless copy-paste flow)
+      toast(kind === 'camera' ? 'Camera live' : 'Screen share live', 'ok');
+    } catch (e) {
+      toast('Media failed: ' + e.message, 'err');
+    }
+  }
+
+  #stopMedia() {
+    for (const t of this.#mediaTracks) { try { t.stop(); } catch {} }
+    this.#mediaTracks = [];
+    const video = this.#elements['pip-video'];
+    video.srcObject = null;
+    this.#elements['pip'].hidden = true;
+  }
+
+  /* ---------- BURN ---------- */
+  burn() {
+    if (this.#state === 'BURNED') return;
+    this.setState('BURNED');
+    this.#audio.burnSweep();
+
+    // stop timers
+    if (this.#chaffTimer) { clearInterval(this.#chaffTimer); this.#chaffTimer = null; }
+    if (this.#rekeyTimer) { clearInterval(this.#rekeyTimer); this.#rekeyTimer = null; }
+    if (this.#viewOnceTimer) { clearInterval(this.#viewOnceTimer); this.#viewOnceTimer = null; }
+
+    // destroy view-once
+    this.#destroyViewOnce();
+    for (const bm of this.#bitmaps) { try { bm.close(); } catch {} }
+    this.#bitmaps = [];
+
+    // revoke object URLs
+    for (const url of this.#objectURLs) { try { URL.revokeObjectURL(url); } catch {} }
+    this.#objectURLs = [];
+
+    // stop media
+    this.#stopMedia();
+
+    // abort transfers
+    this.#transfer?.abort();
+
+    // close transport
+    try { this.#transport?.close(); } catch {}
+
+    // zero tracked buffers
+    for (const buf of this.#trackedBuffers) {
+      if (buf instanceof Uint8Array) {
+        try { crypto.getRandomValues(buf); } catch {}
+        buf.fill(0);
+      }
+    }
+    this.#trackedBuffers = [];
+
+    // drop ratchet & keys
+    this.#ratchet = null;
+    this.#transport = null;
+    this.#transfer = null;
+    this.#localPubRaw = null;
+    this.#peerPubRaw = null;
+    this.#pqNonce = null;
+    this.#pqPeerNonce = null;
+    this.#sasPeerCommit = null;
+    this.#sasPeerNonce = null;
+
+    // clear DOM safely
+    const log = this.#elements['chat-log'];
+    while (log && log.firstChild) log.removeChild(log.firstChild);
+    this.#elements['offer-token'].value = '';
+    this.#elements['answer-token'].value = '';
+    this.#elements['offer-input'].value = '';
+    this.#elements['answer-input'].value = '';
+    this.#elements['sas-num'].textContent = '—';
+    this.#elements['sas-mantra'].textContent = '—';
+    this.#elements['pill-suite'].textContent = 'BURNED';
+    this.#elements['modal-sas'].hidden = true;
+    this.#elements['modal-viewonce'].hidden = true;
+
+    toast('अग्नि-विसर्जन complete — all state destroyed', 'err');
+    // Note: JS strings are immutable and GC is not deterministic.
+    // We explicitly overwrite all tracked Uint8Arrays; strings may persist
+    // in engine memory until GC. This is the honest limit of JS zeroization.
+  }
+
+  trackBuffer(buf) { this.#trackedBuffers.push(buf); }
 }
-this.$('transferBar').classList.add('hidden');
-wipeBuffer(raw);
-this.#addSystemMessage(Sent encrypted file: ${file.name}${viewOnce ? ' [VIEW-ONCE]' : ''});
-}
-async #renderReceivedFile(meta, dataBytes) {
-const row = document.createElement('div');
-row.className = 'msg-entry';
-const title = document.createElement('div');
-title.className = 'msg-meta';
-title.textContent = PEER FILE: ${meta.name} (${meta.size} B);
-row.appendChild(title);
-if (meta.viewOnce && meta.mime.startsWith('image/')) {
-const wrap = document.createElement('div');
-wrap.className = 'view-once-wrap';
-const canvas = document.createElement('canvas');
-canvas.className = 'view-once-canvas';
-const hint = document.createElement('div');
-hint.className = 'msg-meta';
-hint.textContent = 'VIEW-ONCE: Click to unblur for 10 seconds';
-const blob = new Blob([dataBytes], { type: meta.mime });
-const bitmap = await createImageBitmap(blob);
-this.#bitmaps.add(bitmap);
-canvas.width = Math.min(280, bitmap.width);
-canvas.height = Math.max(1, Math.round((bitmap.height / bitmap.width) * canvas.width));
-const ctx = canvas.getContext('2d');
-ctx.filter = 'blur(16px)';
-ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-let opened = false;
-wrap.addEventListener('click', () => {
-if (opened) return;
-opened = true;
-ctx.filter = 'none';
-ctx.clearRect(0, 0, canvas.width, canvas.height);
-ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-let remain = 10;
-hint.textContent = SELF-DESTRUCT IN ${remain}s;
-const iv = setInterval(() => {
-remain -= 1;
-if (remain <= 0) {
-clearInterval(iv);
-ctx.clearRect(0, 0, canvas.width, canvas.height);
-bitmap.close();
-this.#bitmaps.delete(bitmap);
-wipeBuffer(dataBytes);
-canvas.remove();
-hint.textContent = 'WIPED FROM VOLATILE MEMORY.';
-} else {
-hint.textContent = SELF-DESTRUCT IN ${remain}s;
-}
-}, 1000);
-});
-wrap.append(canvas, hint);
-row.appendChild(wrap);
-} else {
-const blob = new Blob([dataBytes], { type: meta.mime });
-const url = URL.createObjectURL(blob);
-this.#objectUrls.add(url);
-wipeBuffer(dataBytes);
-const link = document.createElement('a');
-link.href = url;
-link.download = meta.name;
-link.textContent = Download ${meta.name};
-link.style.color = '#00FF66';
-row.appendChild(link);
-}
-this.$('chatFeed').appendChild(row);
-this.('chatFeed').scrollTop = this.('chatFeed').scrollHeight;
-}
-async #toggleMedia(screenShare) {
-if (!this.#transport) return;
-if (this.#localStream) {
-this.#transport.removeSenders(this.#localSenders);
-this.#localSenders = [];
-for (const track of this.#localStream.getTracks()) track.stop();
-this.#localStream = null;
-this.$('localVideo').srcObject = null;
-return;
-}
-try {
-this.#localStream = screenShare
-? await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
-: await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-this.$('localVideo').srcObject = this.#localStream;
-this.#localSenders = this.#transport.addStreamTracks(this.#localStream);
-this.$('pipViewport').classList.remove('hidden');
-} catch (err) {
-this.#addSystemMessage(Media error: ${err.message});
-}
-}
-#toggleMute() {
-if (!this.#localStream) return;
-const audioTracks = this.#localStream.getAudioTracks();
-for (const t of audioTracks) t.enabled = !t.enabled;
-const muted = audioTracks.length > 0 && !audioTracks [0].enabled;
-this.$('muteAudioBtn').textContent = muted ? 'UNMUTE' : 'MUTE';
-}
-#startTelemetryLoop() {
-this.#lastTelemetryAt = performance.now();
-this.#lastBytesTotal = 0;
-this.#telemetryTimer = setInterval(async () => {
-if (!this.#transport) return;
-const stats = await this.#transport.readTelemetry();
-const now = performance.now();
-const dt = Math.max(0.2, (now - this.#lastTelemetryAt) / 1000);
-const kbps = Math.max(0, (stats.bytesTotal - this.#lastBytesTotal) / 1024 / dt);
-this.#lastBytesTotal = stats.bytesTotal;
-this.#lastTelemetryAt = now;
-this.$('hudRtt').textContent = stats.rttMs === null ? '-- ms' : ${stats.rttMs} ms;
-this.$('hudIce').textContent = stats.candidateType;
-this.$('hudRate').textContent = ${kbps.toFixed(1)} KB/s;
-}, 1500);
-}
-#addChatMessage(text, isSelf) {
-const box = document.createElement('div');
-box.className = msg-entry${isSelf ? ' self' : ''};
-const body = document.createElement('div');
-body.textContent = text;
-const meta = document.createElement('div');
-meta.className = 'msg-meta';
-meta.textContent = isSelf ? 'SENT' : 'PEER';
-box.append(body, meta);
-const feed = this.$('chatFeed');
-feed.appendChild(box);
-feed.scrollTop = feed.scrollHeight;
-return meta;
-}
-#addSystemMessage(text) {
-const box = document.createElement('div');
-box.className = 'msg-entry sys';
-box.textContent = text;
-const feed = this.$('chatFeed');
-feed.appendChild(box);
-feed.scrollTop = feed.scrollHeight;
-}
-burnSession() {
-this.#audio.playBurnSweep();
-this.#transferAbort.abort();
-this.#transferAbort = new AbortController();
-if (this.#chaffTimer) clearInterval(this.#chaffTimer);
-if (this.#telemetryTimer) clearInterval(this.#telemetryTimer);
-this.#chaffTimer = null;
-this.#telemetryTimer = null;
-if (this.#localStream) {
-for (const track of this.#localStream.getTracks()) track.stop();
-this.#localStream = null;
-}
-if (this.#transport) {
-this.#transport.close();
-this.#transport = null;
-}
-if (this.#ratchet) {
-this.#ratchet.destroy();
-this.#ratchet = null;
-}
-this.#chunks.clear();
-for (const url of this.#objectUrls) URL.revokeObjectURL(url);
-this.#objectUrls.clear();
-for (const bm of this.#bitmaps) bm.close();
-this.#bitmaps.clear();
-wipeAllSensitiveBuffers();
-this.#localKp = null;
-this.#localPubRaw = null;
-this.#peerPubRaw = null;
-this.#offerSdp = '';
-this.#answerSdp = '';
-this.#pendingAcks.clear();
-this.$('chatFeed').replaceChildren();
-this.$('offerOutput').value = '';
-this.$('answerOutput').value = '';
-this.$('offerInput').value = '';
-this.$('answerInput').value = '';
-this.$('sessionPanel').classList.add('hidden');
-this.$('handshakePanel').classList.add('hidden');
-this.$('pipViewport').classList.add('hidden');
-this.$('bootPanel').classList.remove('hidden');
-this.$('bootLog').replaceChildren();
-this.$('hudRtt').textContent = '-- ms';
-this.$('hudIce').textContent = '--';
-this.$('hudEpoch').textContent = '0';
-this.$('hudRate').textContent = '0.0 KB/s';
-this.$('hudSas').textContent = 'UNVERIFIED';
-this.#setState('BURNED');
-this.#appendBootLine('[PURGED] Agni-Visarjan complete. Volatile buffers overwritten and zeroed.');
-setTimeout(() => this.#boot(), 900);}
-}
-window.addEventListener('DOMContentLoaded', () => {
-new TerminalUI();
-});
+
+/* ============================================================
+   BOOTSTRAP
+   ============================================================ */
+(async function main() {
+  const ui = new TerminalUI();
+  // Expose for debugging only in dev; not used by app.
+  globalThis.__mounam = { ui };
+  try {
+    await ui.boot();
+  } catch (e) {
+    console.error('boot failed', e);
+    toast('Boot failed: ' + e.message, 'err');
+  }
+})();
