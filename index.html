@@ -1,128 +1,294 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="bn">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none';">
-    <meta http-equiv="Cross-Origin-Opener-Policy" content="same-origin">
-    <meta http-equiv="Cross-Origin-Embedder-Policy" content="require-corp">
-    <meta http-equiv="Permissions-Policy" content="accelerometer=(), camera=(self), microphone=(self), geolocation=(), payment=(), usb=()">
-    <meta http-equiv="Referrer-Policy" content="no-referrer">
-    <meta http-equiv="Cache-Control" content="no-store, max-age=0">
-    <title>Mounam | মৌনম</title>
-    <link rel="stylesheet" href="style.css">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mounam (মৌনম) - Secure P2P</title>
+    <style>
+        :root {
+            --bg: #050507;
+            --primary: #FF6B00;
+            --gold: #D4AF37;
+            --green: #00FF66;
+            --red: #FF2A2A;
+            --text: #E0E0E0;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Courier New', monospace; }
+        body { background-color: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; padding: 20px; }
+        
+        header { text-align: center; margin-bottom: 20px; border-bottom: 1px solid var(--primary); padding-bottom: 10px; }
+        h1 { color: var(--primary); letter-spacing: 2px; }
+        .status { color: var(--green); font-size: 0.9rem; margin-top: 5px; }
+
+        .container { display: flex; flex: 1; gap: 20px; overflow: hidden; }
+        .panel { flex: 1; border: 1px solid #333; padding: 15px; border-radius: 5px; display: flex; flex-direction: column; }
+        
+        textarea {
+            width: 100%; height: 100px; background: #111; color: var(--green);
+            border: 1px solid #444; padding: 10px; margin: 10px 0; resize: none; font-size: 0.8rem;
+        }
+        textarea:focus { outline: 1px solid var(--primary); }
+
+        button {
+            background: transparent; color: var(--primary); border: 1px solid var(--primary);
+            padding: 10px; cursor: pointer; font-weight: bold; transition: 0.3s; margin-top: 5px;
+        }
+        button:hover { background: var(--primary); color: #000; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+        .chat-box { flex: 1; overflow-y: auto; border: 1px solid #333; padding: 10px; margin-bottom: 10px; background: #0a0a0c; }
+        .msg { padding: 8px 12px; margin: 5px 0; border-radius: 4px; max-width: 80%; word-wrap: break-word; }
+        .msg.sent { background: rgba(0, 255, 102, 0.1); border-left: 3px solid var(--green); align-self: flex-end; margin-left: auto; }
+        .msg.received { background: rgba(255, 107, 0, 0.1); border-left: 3px solid var(--primary); }
+
+        .input-area { display: flex; gap: 10px; }
+        input[type="text"] { flex: 1; background: #111; border: 1px solid #444; color: white; padding: 10px; }
+        
+        .burn-btn {
+            position: fixed; bottom: 20px; right: 20px; background: var(--red); color: white;
+            border: none; padding: 15px 25px; font-weight: bold; cursor: pointer; box-shadow: 0 0 15px var(--red);
+        }
+        .burn-btn:hover { background: #cc0000; }
+
+        .hidden { display: none !important; }
+        .error { color: var(--red); font-size: 0.8rem; margin-top: 5px; }
+    </style>
 </head>
 <body>
-    <div id="crt-overlay" aria-hidden="true"></div>
-    
-    <header id="app-header">
-        <div class="emblem-container">
-            <svg viewBox="0 0 100 100" class="sacred-geometry" aria-label="Sri Yantra Wireframe">
-                <circle cx="50" cy="50" r="48" fill="none" stroke="var(--sacred-fire)" stroke-width="1"/>
-                <polygon points="50,10 90,80 10,80" fill="none" stroke="var(--antique-gold)" stroke-width="1"/>
-                <polygon points="50,90 10,20 90,20" fill="none" stroke="var(--antique-gold)" stroke-width="1"/>
-                <circle cx="50" cy="50" r="15" fill="none" stroke="var(--prana-matrix)" stroke-width="1"/>
-            </svg>
-        </div>
-        <div class="status-pills">
-            <span id="status-samvad" class="pill">[संवाद / SAMVAD]</span>
-            <span id="status-suite" class="pill suite-badge">[गुप्त-कूट / INIT]</span>
-            <span id="status-trace" class="pill zero-trace">[मौनम / ZERO-TRACE]</span>
-        </div>
-    </header>
 
-    <main id="app-main">
-        <section id="phase-boot" class="phase active">
-            <div class="terminal-text">Initializing entropy pool and cryptographic primitives...</div>
-            <div id="boot-log" class="log-container"></div>
-        </section>
+<header>
+    <h1>মৌনম (MOUNAM)</h1>
+    <div class="status" id="statusText">[STATUS]: INITIALIZING...</div>
+</header>
 
-        <section id="phase-idle" class="phase">
-            <div class="panel">
-                <h2>[01] INITIATE (आह्वान)</h2>
-                <button id="btn-generate-offer" class="btn-primary">Generate Offer Token</button>
-                <div class="token-display">
-                    <textarea id="offer-token" readonly placeholder="Compressed Offer Token will appear here..."></textarea>
-                    <button id="btn-copy-offer" class="btn-secondary">Copy</button>
-                </div>
-                <div class="token-input">
-                    <textarea id="answer-token-input" placeholder="Paste Peer Answer Token here..."></textarea>
-                    <button id="btn-process-answer" class="btn-primary">Establish Tunnel</button>
-                </div>
-            </div>
-            <div class="panel">
-                <h2>[02] JOIN (प्रवेश)</h2>
-                <div class="token-input">
-                    <textarea id="offer-token-input" placeholder="Paste Peer Offer Token here..."></textarea>
-                    <button id="btn-process-offer" class="btn-primary">Validate & Generate Answer</button>
-                </div>
-                <div class="token-display">
-                    <textarea id="answer-token" readonly placeholder="Compressed Answer Token will appear here..."></textarea>
-                    <button id="btn-copy-answer" class="btn-secondary">Copy</button>
-                </div>
-            </div>
-        </section>
+<div class="container">
+    <!-- Connection Panel -->
+    <div class="panel" id="connPanel">
+        <h3>১. কানেকশন সেটআপ</h3>
+        <p style="font-size: 0.8rem; color: #888;">প্রথমে 'Generate Offer' ক্লিক করুন। কোডটি কপি করে অন্য জনকে দিন।</p>
+        
+        <button id="btnCreateOffer" onclick="createOffer()">Generate Offer Token</button>
+        <textarea id="offerOutput" readonly placeholder="Offer Token will appear here..."></textarea>
+        <button onclick="copyText('offerOutput')">Copy Offer</button>
 
-        <section id="phase-handshake" class="phase">
-            <div class="panel center-panel">
-                <h2>Commit-Reveal SAS Verification</h2>
-                <div id="sas-commit" class="sas-display">Waiting for peer commitment...</div>
-                <div id="sas-reveal" class="sas-display hidden">
-                    <div id="safety-number" class="safety-number"></div>
-                    <div id="vedic-mantra" class="vedic-mantra"></div>
-                </div>
-                <button id="btn-verify-sas" class="btn-primary hidden">Verify & Unlock</button>
-            </div>
-        </section>
+        <hr style="border-color: #333; margin: 15px 0;">
 
-        <section id="phase-verified" class="phase">
-            <div class="chat-container">
-                <div id="chat-history" class="chat-history"></div>
-                <div class="chat-input-area">
-                    <input type="text" id="msg-input" placeholder="Type encrypted message..." autocomplete="off">
-                    <button id="btn-send-msg" class="btn-icon">➤</button>
-                    <label class="toggle-switch">
-                        <input type="checkbox" id="toggle-chaff">
-                        <span class="slider"></span>
-                        <span class="label-text">Chaff</span>
-                    </label>
-                    <label class="toggle-switch">
-                        <input type="checkbox" id="toggle-view-once">
-                        <span class="slider"></span>
-                        <span class="label-text">View-Once</span>
-                    </label>
-                    <input type="file" id="file-input" hidden>
-                    <button id="btn-attach-file" class="btn-icon">📎</button>
-                </div>
-            </div>
-            <div class="media-container">
-                <video id="local-video" autoplay muted playsinline></video>
-                <video id="remote-video" autoplay playsinline></video>
-                <div class="media-controls">
-                    <button id="btn-toggle-cam" class="btn-secondary">Cam</button>
-                    <button id="btn-toggle-mic" class="btn-secondary">Mic</button>
-                    <button id="btn-share-screen" class="btn-secondary">Screen</button>
-                </div>
-            </div>
-            <div id="telemetry-hud" class="telemetry-hud">
-                <div>RTT: <span id="hud-rtt">--</span>ms</div>
-                <div>ICE: <span id="hud-ice">--</span></div>
-                <div>Epoch: <span id="hud-epoch">0</span></div>
-                <div>Padding: <span id="hud-padding">--</span></div>
-                <div>Throughput: <span id="hud-throughput">0</span> KB/s</div>
-            </div>
-        </section>
-    </main>
+        <p style="font-size: 0.8rem; color: #888;">অথবা, অন্য জনের Offer কোড এখানে পেস্ট করুন:</p>
+        <textarea id="answerInput" placeholder="Paste Offer Token here..."></textarea>
+        <button id="btnCreateAnswer" onclick="createAnswer()">Validate & Generate Answer</button>
+        <textarea id="answerOutput" readonly placeholder="Answer Token will appear here..."></textarea>
+        <button onclick="copyText('answerOutput')">Copy Answer</button>
 
-    <button id="btn-emergency-burn" class="burn-button" title="Emergency Burn (Double ESC)">[अग्नि-विसर्जन / BURN]</button>
-    
-    <div id="view-once-modal" class="modal hidden">
-        <div class="modal-content">
-            <canvas id="view-once-canvas"></canvas>
-            <div id="view-once-timer" class="timer">10</div>
-        </div>
+        <hr style="border-color: #333; margin: 15px 0;">
+
+        <p style="font-size: 0.8rem; color: #888;">অন্য জনের Answer কোড এখানে পেস্ট করুন:</p>
+        <textarea id="finalAnswerInput" placeholder="Paste Answer Token here..."></textarea>
+        <button id="btnConnect" onclick="connectPeer()">Establish Connection</button>
+        <div id="errorMsg" class="error"></div>
     </div>
 
-    <script src="app.js" type="module"></script>
+    <!-- Chat Panel -->
+    <div class="panel hidden" id="chatPanel">
+        <h3>২. এনক্রিপ্টেড চ্যাট</h3>
+        <div class="chat-box" id="chatBox"></div>
+        <div class="input-area">
+            <input type="text" id="msgInput" placeholder="Type a message..." onkeypress="handleEnter(event)">
+            <button onclick="sendMessage()" style="margin-top:0; width: 80px;">Send</button>
+        </div>
+    </div>
+</div>
+
+<button class="burn-btn" onclick="burnAll()">[ অগ্নি-বিসর্জন / BURN ]</button>
+
+<script>
+    let pc;
+    let dc;
+    let isInitiator = false;
+
+    // WebRTC Configuration (Using public Google STUN)
+    const rtcConfig = {
+        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+    };
+
+    function updateStatus(msg, color = '#00FF66') {
+        const el = document.getElementById('statusText');
+        el.textContent = `[STATUS]: ${msg}`;
+        el.style.color = color;
+    }
+
+    function showError(msg) {
+        document.getElementById('errorMsg').textContent = msg;
+        setTimeout(() => document.getElementById('errorMsg').textContent = '', 5000);
+    }
+
+    // 1. Create Offer
+    async function createOffer() {
+        try {
+            updateStatus('Gathering ICE candidates...', '#D4AF37');
+            isInitiator = true;
+            pc = new RTCPeerConnection(rtcConfig);
+            setupDataChannel();
+            
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            
+            // Wait for ICE gathering to complete
+            await waitForIceGathering(pc);
+            
+            document.getElementById('offerOutput').value = btoa(JSON.stringify(pc.localDescription));
+            updateStatus('Offer Ready! Copy and send to peer.', '#00FF66');
+        } catch (e) {
+            showError('Failed to create offer: ' + e.message);
+            updateStatus('ERROR', '#FF2A2A');
+        }
+    }
+
+    // 2. Create Answer
+    async function createAnswer() {
+        try {
+            const offerStr = document.getElementById('answerInput').value.trim();
+            if (!offerStr) return showError('Please paste an Offer token first.');
+            
+            updateStatus('Processing Offer...', '#D4AF37');
+            const offerDesc = JSON.parse(atob(offerStr));
+            
+            pc = new RTCPeerConnection(rtcConfig);
+            pc.ondatachannel = (event) => {
+                dc = event.channel;
+                setupChannelEvents();
+            };
+            
+            await pc.setRemoteDescription(offerDesc);
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            
+            await waitForIceGathering(pc);
+            
+            document.getElementById('answerOutput').value = btoa(JSON.stringify(pc.localDescription));
+            updateStatus('Answer Ready! Copy and send back.', '#00FF66');
+        } catch (e) {
+            showError('Invalid Offer Token or Error: ' + e.message);
+            updateStatus('ERROR', '#FF2A2A');
+        }
+    }
+
+    // 3. Finalize Connection
+    async function connectPeer() {
+        try {
+            const answerStr = document.getElementById('finalAnswerInput').value.trim();
+            if (!answerStr) return showError('Please paste an Answer token first.');
+            
+            updateStatus('Establishing secure tunnel...', '#D4AF37');
+            const answerDesc = JSON.parse(atob(answerStr));
+            await pc.setRemoteDescription(answerDesc);
+        } catch (e) {
+            showError('Invalid Answer Token: ' + e.message);
+            updateStatus('ERROR', '#FF2A2A');
+        }
+    }
+
+    // Helper: Wait for ICE
+    function waitForIceGathering(pc) {
+        return new Promise(resolve => {
+            if (pc.iceGatheringState === 'complete') {
+                resolve();
+            } else {
+                const check = () => {
+                    if (pc.iceGatheringState === 'complete') {
+                        pc.removeEventListener('icegatheringstatechange', check);
+                        resolve();
+                    }
+                };
+                pc.addEventListener('icegatheringstatechange', check);
+                // Fallback timeout of 3 seconds
+                setTimeout(resolve, 3000);
+            }
+        });
+    }
+
+    // Data Channel Setup
+    function setupDataChannel() {
+        dc = pc.createDataChannel('mounam-chat', { ordered: true });
+        setupChannelEvents();
+    }
+
+    function setupChannelEvents() {
+        dc.onopen = () => {
+            updateStatus('CONNECTED (P2P SECURE)', '#00FF66');
+            document.getElementById('connPanel').classList.add('hidden');
+            document.getElementById('chatPanel').classList.remove('hidden');
+        };
+        
+        dc.onmessage = (event) => {
+            addMessage(event.data, 'received');
+        };
+
+        dc.onclose = () => {
+            updateStatus('DISCONNECTED', '#FF2A2A');
+        };
+    }
+
+    // Chat Functions
+    function sendMessage() {
+        const input = document.getElementById('msgInput');
+        const text = input.value.trim();
+        if (!text || !dc || dc.readyState !== 'open') return;
+        
+        // Simple application-layer obfuscation (Base64) + Send
+        // Note: WebRTC Data Channels are already encrypted via DTLS-SRTP by the browser.
+        const payload = btoa(unescape(encodeURIComponent(text)));
+        dc.send(payload);
+        
+        addMessage(text, 'sent');
+        input.value = '';
+    }
+
+    function addMessage(text, type) {
+        const chatBox = document.getElementById('chatBox');
+        const div = document.createElement('div');
+        div.className = `msg ${type}`;
+        
+        // If received, decode from base64
+        if (type === 'received') {
+            try {
+                text = decodeURIComponent(escape(atob(text)));
+            } catch(e) {
+                text = "[Decryption Error]";
+            }
+        }
+        
+        div.textContent = text;
+        chatBox.appendChild(div);
+        chatBox.scrollTop = chatBox.scrollHeight;
+    }
+
+    function handleEnter(e) {
+        if (e.key === 'Enter') sendMessage();
+    }
+
+    function copyText(id) {
+        const el = document.getElementById(id);
+        el.select();
+        document.execCommand('copy');
+        alert('Copied to clipboard!');
+    }
+
+    // Agni-Visarjan (Burn)
+    function burnAll() {
+        if(!confirm("Are you sure? This will destroy all data and connections permanently.")) return;
+        
+        if (dc) dc.close();
+        if (pc) pc.close();
+        
+        document.body.innerHTML = `
+            <div style="display:flex; justify-content:center; align-items:center; height:100vh; flex-direction:column;">
+                <h1 style="color: #FF2A2A; font-size: 3rem;">[ অগ্নি-বিসর্জন সম্পন্ন ]</h1>
+                <p style="color: #888;">All cryptographic keys, buffers, and connections have been severed.</p>
+                <p style="color: #888;">Refresh the page to restart.</p>
+            </div>
+        `;
+    }
+</script>
+
 </body>
 </html>
