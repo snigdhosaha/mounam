@@ -1,176 +1,185 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://googleapis.com; font-src https://gstatic.com; img-src 'self' blob:; media-src 'self' blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
-  <title>MOUNAM (মৌনম) — Zero-Trace P2P Ephemeral Terminal</title>
-  <link rel="preconnect" href="https://googleapis.com" crossorigin>
-  <link rel="preconnect" href="https://gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://googleapis.com">
-  <link rel="stylesheet" href="style.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>মৌনম · Mounam — Zero-Trace P2P</title>
+<link rel="stylesheet" href="style.css">
 </head>
-<body data-state="BOOT" data-crt="on">
-  <div class="crt-overlay" aria-hidden="true"></div>
+<body>
+<div id="app" class="app" data-state="BOOT">
 
-  <div class="terminal-shell">
-    <header class="terminal-header">
-      <div class="brand-group">
-        <svg class="yantra-emblem" viewBox="0 0 64 64" width="38" height="38" aria-hidden="true">
-          <circle cx="32" cy="32" r="29" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.65"/>
-          <polygon points="32,7 54,46 10,46" fill="none" stroke="currentColor" stroke-width="1.3"/>
-          <polygon points="32,57 54,18 10,18" fill="none" stroke="#D4AF37" stroke-width="1.1"/>
-          <text x="32" y="38" text-anchor="middle" fill="#FF6B00" font-size="18" font-family="Noto Sans Devanagari, sans-serif">ॐ</text>
-        </svg>
-        <div class="brand-titles">
-          <h1>MOUNAM <span class="indic-title">মৌনম</span></h1>
-          <div class="status-pills">
-            <span class="pill pill-saffron">[संवाद / SAMVAD]</span>
-            <span class="pill pill-gold" id="suiteBadge">[गुप्त-कूट / P-384 + RATCHET + AES-256-GCM]</span>
-            <span class="pill pill-green">[मौनम / ZERO-TRACE]</span>
+  <!-- ============ HEADER ============ -->
+  <header class="hdr" role="banner">
+    <div class="hdr-brand">
+      <svg class="emblem" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+        <g fill="none" stroke="currentColor" stroke-width="1.4">
+          <circle cx="32" cy="32" r="29" opacity=".55"/>
+          <circle cx="32" cy="32" r="22" opacity=".35"/>
+          <path d="M32 6 L54 50 L10 50 Z" opacity=".45"/>
+          <path d="M32 58 L10 14 L54 14 Z" opacity=".45"/>
+          <circle cx="32" cy="32" r="6" fill="currentColor" opacity=".85"/>
+          <path d="M22 26 q10 -14 20 0 q-4 8 -10 8 q-6 0 -10 -8 Z" opacity=".9"/>
+          <circle cx="32" cy="16" r="2.2" fill="currentColor"/>
+        </g>
+      </svg>
+      <div class="brand-txt">
+        <span class="brand-bn">মৌনম</span>
+        <span class="brand-en">MO U N A M</span>
+      </div>
+    </div>
+    <div class="hdr-pills" role="status" aria-live="polite">
+      <span class="pill pill-state" id="pill-state">BOOT</span>
+      <span class="pill pill-suite" id="pill-suite">गुप्त-कूट · P-384</span>
+      <span class="pill pill-trace" id="pill-trace">मौनम · ZERO-TRACE</span>
+    </div>
+    <div class="hdr-actions">
+      <button class="btn btn-ghost" id="btn-sensory" type="button" title="Toggle CRT / Audio">◈ SENSORY</button>
+      <button class="btn btn-burn" id="btn-burn" type="button" title="Emergency Burn (double Esc)">अग्नि-विसर्जन · BURN</button>
+    </div>
+  </header>
+
+  <!-- ============ BOOT PANEL ============ -->
+  <section class="panel panel-boot" id="panel-boot" aria-label="Boot">
+    <div class="boot-box">
+      <h1 class="boot-title">मौनम <span>·</span> MO U N A M</h1>
+      <p class="boot-sub">Zero-knowledge · Serverless · Ephemeral P2P</p>
+      <ul class="boot-checks" id="boot-checks"></ul>
+      <div class="boot-bar"><div class="boot-bar-fill" id="boot-bar-fill"></div></div>
+    </div>
+  </section>
+
+  <!-- ============ HANDSHAKE PANEL ============ -->
+  <section class="panel panel-handshake" id="panel-handshake" aria-label="Handshake" hidden>
+    <div class="hs-grid">
+
+      <div class="hs-col">
+        <h2 class="hs-title"><span class="hs-num">01</span> INITIATE <em>आह्वान</em></h2>
+        <p class="hs-desc">Gather ICE, sanitize SDP, compress, CRC-32C sign, Base64URL encode.</p>
+        <button class="btn btn-primary" id="btn-initiate" type="button">Generate Offer Token</button>
+        <div class="token-wrap" id="offer-wrap" hidden>
+          <textarea class="token-area" id="offer-token" readonly spellcheck="false" aria-label="Offer token"></textarea>
+          <div class="token-actions">
+            <button class="btn btn-gold" id="btn-copy-offer" type="button">⧉ Copy Offer</button>
+            <span class="token-meta" id="offer-meta"></span>
+          </div>
+          <label class="lbl" for="answer-input">Paste Peer Answer Token</label>
+          <textarea class="token-area" id="answer-input" spellcheck="false" placeholder="Paste answer token…" aria-label="Answer token input"></textarea>
+          <button class="btn btn-primary" id="btn-apply-answer" type="button">Apply Answer &amp; Connect</button>
+        </div>
+      </div>
+
+      <div class="hs-col">
+        <h2 class="hs-title"><span class="hs-num">02</span> JOIN <em>प्रवेश</em></h2>
+        <p class="hs-desc">Validate, CRC-32C verify, decompress Offer, emit Answer token.</p>
+        <label class="lbl" for="offer-input">Paste Peer Offer Token</label>
+        <textarea class="token-area" id="offer-input" spellcheck="false" placeholder="Paste offer token…" aria-label="Offer token input"></textarea>
+        <button class="btn btn-primary" id="btn-join" type="button">Accept Offer &amp; Generate Answer</button>
+        <div class="token-wrap" id="answer-wrap" hidden>
+          <textarea class="token-area" id="answer-token" readonly spellcheck="false" aria-label="Answer token"></textarea>
+          <div class="token-actions">
+            <button class="btn btn-gold" id="btn-copy-answer" type="button">⧉ Copy Answer</button>
+            <span class="token-meta" id="answer-meta"></span>
           </div>
         </div>
       </div>
 
-      <div class="header-controls">
-        <span class="fsm-badge" id="fsmBadge">STATE: BOOT</span>
-        <button type="button" class="btn-mini" id="toggleCrtBtn" title="Toggle CRT scanlines">CRT: ON</button>
-        <button type="button" class="btn-mini" id="toggleAudioBtn" title="Toggle synthesized audio">SFX: ON</button>
-        <button type="button" class="btn-burn" id="burnBtn" title="Emergency memory zeroization (Esc twice)">[अग्नि-विसर्जन / BURN]</button>
+    </div>
+  </section>
+
+  <!-- ============ COMMAND CENTER ============ -->
+  <section class="panel panel-console" id="panel-console" aria-label="Encrypted Command Center" hidden>
+    <div class="console-grid">
+
+      <!-- LEFT: chat + composer -->
+      <div class="col-chat">
+        <div class="chat-log" id="chat-log" role="log" aria-live="polite"></div>
+        <div class="composer">
+          <input class="composer-input" id="composer-input" type="text" placeholder="Encrypted message…" autocomplete="off" aria-label="Message">
+          <button class="btn btn-primary" id="btn-send" type="button">SEND</button>
+          <label class="btn btn-ghost file-btn" title="Send file">
+            ⬆ FILE
+            <input type="file" id="file-input" hidden>
+          </label>
+          <button class="btn btn-ghost" id="btn-viewonce" type="button" title="Send view-once image">👁 ONCE</button>
+        </div>
       </div>
-    </header>
 
-    <section class="telemetry-hud" aria-label="Network and cryptographic telemetry">
-      <div class="hud-item"><span class="hud-label">RTT</span><span class="hud-val" id="hudRtt">-- ms</span></div>
-      <div class="hud-item"><span class="hud-label">ICE PAIR</span><span class="hud-val" id="hudIce">--</span></div>
-      <div class="hud-item"><span class="hud-label">EPOCH</span><span class="hud-val" id="hudEpoch">0</span></div>
-      <div class="hud-item"><span class="hud-label">PADMÉ</span><span class="hud-val" id="hudBucket">1024 B</span></div>
-      <div class="hud-item"><span class="hud-label">THROUGHPUT</span><span class="hud-val" id="hudRate">0.0 KB/s</span></div>
-      <div class="hud-item"><span class="hud-label">SAS</span><span class="hud-val" id="hudSas">UNVERIFIED</span></div>
-    </section>
-
-    <main class="workspace">
-      <section class="panel boot-panel" id="bootPanel" aria-live="polite">
-        <div class="panel-heading">&gt; INITIALIZING ZERO-TRACE SUBSYSTEMS</div>
-        <div class="boot-log" id="bootLog"></div>
-      </section>
-
-      <section class="panel handshake-panel hidden" id="handshakePanel">
-        <div class="tab-bar" role="tablist">
-          <button type="button" class="tab-btn active" id="tabInitiate" role="tab" aria-selected="true">[01] INITIATE (आह्वान)</button>
-          <button type="button" class="tab-btn" id="tabJoin" role="tab" aria-selected="false">[02] JOIN (प्रवेश)</button>
+      <!-- RIGHT: telemetry + controls -->
+      <aside class="col-side">
+        <div class="side-block">
+          <h3 class="side-title">NETWORK TELEMETRY</h3>
+          <dl class="tele" id="telemetry">
+            <dt>RTT</dt><dd id="tele-rtt">—</dd>
+            <dt>ICE PAIR</dt><dd id="tele-pair">—</dd>
+            <dt>RATCHET EPOCH</dt><dd id="tele-epoch">—</dd>
+            <dt>PADDING BUCKET</dt><dd id="tele-bucket">—</dd>
+            <dt>THROUGHPUT</dt><dd id="tele-throughput">—</dd>
+          </dl>
         </div>
 
-        <div class="handshake-body" id="initiatePane">
-          <div class="action-row">
-            <button type="button" class="btn-primary" id="createOfferBtn">GENERATE OFFER TOKEN</button>
-            <button type="button" class="btn-mini" id="copyOfferBtn" disabled>COPY OFFER</button>
-            <button type="button" class="btn-mini" id="toggleFountainOfferBtn" disabled>AIR-GAP CHUNKS</button>
-          </div>
-          <label class="field-label" for="offerOutput">OUTBOUND OFFER TOKEN (DEFLATE-RAW + CRC-32C + B64URL)</label>
-          <textarea id="offerOutput" class="token-box" readonly spellcheck="false" placeholder="Press GENERATE OFFER TOKEN to gather ICE candidates and sanitize SDP..."></textarea>
-          <div class="visual-hash-strip" id="offerVisualStrip" aria-label="Deterministic token visual fingerprint"></div>
-          <pre class="fountain-box hidden" id="offerFountainBox"></pre>
+        <div class="side-block">
+          <h3 class="side-title">PRIVACY PROFILE</h3>
+          <label class="chk"><input type="checkbox" id="chk-chaff" checked> <span>Chaff / cover traffic</span></label>
+          <label class="chk"><input type="checkbox" id="chk-pad" checked> <span>PADMÉ bucket padding</span></label>
+          <label class="chk"><input type="checkbox" id="chk-sensory" checked> <span>CRT / synth audio</span></label>
+        </div>
 
-          <label class="field-label" for="answerInput">PASTE PEER ANSWER TOKEN</label>
-          <textarea id="answerInput" class="token-box" spellcheck="false" placeholder="Paste peer's Answer token here (single token or M1:i/N chunks)..."></textarea>
-          <div class="action-row">
-            <button type="button" class="btn-primary" id="acceptAnswerBtn">BIND ANSWER &amp; CONNECT</button>
+        <div class="side-block">
+          <h3 class="side-title">LIVE MEDIA (PiP)</h3>
+          <div class="pip" id="pip" hidden>
+            <video id="pip-video" playsinline muted></video>
+          </div>
+          <div class="media-btns">
+            <button class="btn btn-ghost" id="btn-cam" type="button">📷 CAM</button>
+            <button class="btn btn-ghost" id="btn-screen" type="button">🖥 SCREEN</button>
+            <button class="btn btn-ghost" id="btn-media-stop" type="button">■ STOP</button>
           </div>
         </div>
 
-        <div class="handshake-body hidden" id="joinPane">
-          <label class="field-label" for="offerInput">PASTE INITIATOR OFFER TOKEN</label>
-          <textarea id="offerInput" class="token-box" spellcheck="false" placeholder="Paste Initiator's Offer token here (single token or M1:i/N chunks)..."></textarea>
-          <div class="action-row">
-            <button type="button" class="btn-primary" id="createAnswerBtn">VALIDATE OFFER &amp; GENERATE ANSWER</button>
-            <button type="button" class="btn-mini" id="copyAnswerBtn" disabled>COPY ANSWER</button>
-            <button type="button" class="btn-mini" id="toggleFountainAnswerBtn" disabled>AIR-GAP CHUNKS</button>
-          </div>
-          <label class="field-label" for="answerOutput">OUTBOUND ANSWER TOKEN</label>
-          <textarea id="answerOutput" class="token-box" readonly spellcheck="false" placeholder="Answer token will appear after ICE gathering completes..."></textarea>
-          <div class="visual-hash-strip" id="answerVisualStrip" aria-label="Deterministic token visual fingerprint"></div>
-          <pre class="fountain-box hidden" id="answerFountainBox"></pre>
+        <div class="side-block">
+          <h3 class="side-title">VERIFICATION</h3>
+          <button class="btn btn-gold" id="btn-sas" type="button">Commit-Reveal SAS</button>
         </div>
+      </aside>
 
-        <div class="status-line" id="handshakeStatus">Awaiting local signaling action.</div>
-      </section>
+    </div>
+  </section>
 
-      <section class="panel session-panel hidden" id="sessionPanel">
-        <div class="session-toolbar">
-          <button type="button" class="btn-gold" id="openSasBtn">VERIFY SAS / MANTRA</button>
-          <label class="inline-ctrl">
-            <span>PADMÉ</span>
-            <select id="paddingSelect">
-              <option value="256">256 B</option>
-              <option value="1024" selected>1 KB</option>
-              <option value="4096">4 KB</option>
-              <option value="16384">16 KB</option>
-            </select>
-          </label>
-          <button type="button" class="btn-mini" id="chaffToggleBtn">CHAFF: OFF</button>
-          <button type="button" class="btn-mini" id="rekeyBtn">DH REKEY</button>
-          <button type="button" class="btn-mini" id="camToggleBtn">CAM/MIC</button>
-          <button type="button" class="btn-mini" id="screenToggleBtn">SCREEN</button>
-          <label class="btn-mini file-label">
-            SEND FILE
-            <input type="file" id="fileInput" hidden>
-          </label>
-          <label class="inline-ctrl">
-            <input type="checkbox" id="viewOnceCheckbox">
-            <span>VIEW-ONCE (10s)</span>
-          </label>
-        </div>
-
-        <div class="transfer-bar hidden" id="transferBar">
-          <span id="transferLabel">TRANSFERRING...</span>
-          <progress id="transferProgress" value="0" max="100"></progress>
-        </div>
-
-        <div class="chat-feed" id="chatFeed" role="log" aria-live="polite"></div>
-
-        <form class="composer" id="chatForm" autocomplete="off">
-          <input type="text" id="chatInput" maxlength="8192" placeholder="Transmit encrypted ephemeral frame..." aria-label="Message text">
-          <button type="submit" class="btn-primary">SEND</button>
-        </form>
-      </section>
-    </main>
+  <!-- ============ SAS MODAL ============ -->
+  <div class="modal" id="modal-sas" hidden role="dialog" aria-modal="true" aria-labelledby="sas-title">
+    <div class="modal-box">
+      <h2 class="modal-title" id="sas-title">Safety Number &amp; Mantra Fingerprint</h2>
+      <div class="sas-num" id="sas-num">—</div>
+      <div class="sas-mantra" id="sas-mantra">—</div>
+      <p class="sas-hint">Compare both sides out-of-band before trusting. Commit-reveal prevents grinding.</p>
+      <div class="modal-actions">
+        <button class="btn btn-primary" id="btn-sas-close" type="button">CLOSE</button>
+      </div>
+    </div>
   </div>
 
-  <aside class="pip-viewport hidden" id="pipViewport" aria-label="Encrypted live media viewport">
-    <div class="pip-header" id="pipDragHandle">
-      <span>LIVE P2P MEDIA</span>
-      <div class="pip-actions">
-        <button type="button" class="btn-mini" id="muteAudioBtn">MUTE</button>
-        <button type="button" class="btn-mini" id="collapsePipBtn">_</button>
+  <!-- ============ VIEW-ONCE MODAL ============ -->
+  <div class="modal" id="modal-viewonce" hidden role="dialog" aria-modal="true" aria-labelledby="vo-title">
+    <div class="modal-box modal-box-vo">
+      <h2 class="modal-title" id="vo-title">View-Once Media</h2>
+      <div class="vo-stage">
+        <canvas id="vo-canvas" class="vo-canvas" width="640" height="480"></canvas>
+        <div class="vo-lock" id="vo-lock">CLICK TO REVEAL</div>
+        <div class="vo-count" id="vo-count" hidden>10</div>
       </div>
+      <p class="vo-hint" id="vo-hint">Decoding into ImageBitmap…</p>
     </div>
-    <div class="pip-videos">
-      <video id="remoteVideo" autoplay playsinline></video>
-      <video id="localVideo" autoplay playsinline muted></video>
-    </div>
-  </aside>
+  </div>
 
-  <dialog class="sas-modal" id="sasModal">
-    <div class="modal-head">
-      <h2>COMMIT-REVEAL SAS &amp; VEDIC MANTRA</h2>
-      <button type="button" class="btn-mini" id="closeSasBtn">CLOSE</button>
-    </div>
-    <p class="modal-note">Compare out-of-band over voice or in person. Both peers committed <code>SHA-256(pubKey || nonce256)</code> prior to reveal.</p>
-    <div class="sas-block">
-      <div class="field-label">60-DIGIT SAFETY NUMBER</div>
-      <div class="sas-digits" id="sasDigits">PENDING COMMIT-REVEAL...</div>
-    </div>
-    <div class="sas-block">
-      <div class="field-label">VEDIC MANTRA FINGERPRINT</div>
-      <div class="sas-mantra" id="sasMantra">PENDING COMMIT-REVEAL...</div>
-    </div>
-    <div class="modal-foot">
-      <button type="button" class="btn-green" id="confirmSasBtn">MARK VERIFIED</button>
-    </div>
-  </dialog>
+  <!-- ============ TOAST ============ -->
+  <div class="toast" id="toast" hidden role="alert"></div>
 
-  <script type="module" src="app.js"></script>
+</div>
+<script type="module" src="app.js"></script>
 </body>
 </html>
